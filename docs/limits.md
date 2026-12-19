@@ -389,7 +389,9 @@ hosts archive with `lib.exe`, which `ZERO_AR_DATE` does not affect, so the check
 reports itself as not applicable there. On Windows, mbx instead rewrites the
 member dates of the archives a build script leaves in `OUT_DIR` once the script
 succeeds, to the `-1` that `lib.exe /Brepro` writes, under the same
-`ar_determinism` setting. Dates that are already `0` are left alone. Elsewhere it tries `ar` and `ranlib` on
+`ar_determinism` setting. Dates that are already `0` are left alone. Target
+seeding copies a build script's finished run into another checkout only when
+that checkout's setting would have produced the same dates. Elsewhere it tries `ar` and `ranlib` on
 `PATH`, falling back independently to `llvm-ar` and `llvm-ranlib` when the
 corresponding unprefixed command is missing. A command that runs but fails is
 reported rather than replaced by a fallback. This probes the host tools, not
@@ -428,7 +430,9 @@ only together with `/experimental:deterministic`, so mbx passes both. Unlike
 `-fdebug-prefix-map`, `/pathmap` also rewrites `__FILE__` in files under
 `OUT_DIR`. Deterministic mode warns (C5048) about `__DATE__` and `__TIME__`;
 mbx turns that warning off so `/WX` builds still compile, and a compilation
-that uses either macro is not cached.
+that uses either macro, in a source file or in a `-D`/`/D` definition, is not
+cached. Neither is one whose definition pastes tokens (`##`), which could
+assemble such a macro.
 
 An object that still embeds a path is stored under a key tied to the roots it
 names. One that names only a path outside the checkout, such as a registry

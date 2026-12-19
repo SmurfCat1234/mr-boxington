@@ -555,12 +555,14 @@ fn apply_ar_determinism(command: &mut Command) {
 /// run whose rewrite failed is not published under a key that says it did.
 fn normalize_out_dir_archives() -> bool {
     if !rewrites_archive_dates() {
+        record_archive_dates(false);
         return true;
     }
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
         return true;
     };
     let Ok(files) = walk_files(&out_dir) else {
+        record_archive_dates(false);
         return false;
     };
     let mut normalized = true;
@@ -573,7 +575,34 @@ fn normalize_out_dir_archives() -> bool {
             ));
         }
     }
+    record_archive_dates(normalized);
     normalized
+}
+
+/// The file beside `OUT_DIR` that says its archives carry the dates
+/// `lib.exe /Brepro` writes. Seeding reads it, so a unit Cargo will take as
+/// fresh is copied only into a build whose policy would have made the same
+/// archives.
+pub(crate) const ARCHIVE_DATES_STAMP: &str = "mbx-archive-dates";
+
+/// Record beside `OUT_DIR` whether its archives had their dates rewritten.
+/// Windows only, where the rewrite happens; a run under another policy
+/// removes an earlier record.
+fn record_archive_dates(rewritten: bool) {
+    if !cfg!(windows) {
+        return;
+    }
+    let Some(stamp) = std::env::var_os("OUT_DIR")
+        .map(PathBuf::from)
+        .and_then(|out_dir| Some(out_dir.parent()?.join(ARCHIVE_DATES_STAMP)))
+    else {
+        return;
+    };
+    if rewritten {
+        let _ = std::fs::write(stamp, "lib-brepro");
+    } else {
+        let _ = std::fs::remove_file(stamp);
+    }
 }
 
 /// Whether this run rewrites the dates of the archives in `OUT_DIR`.
@@ -712,6 +741,8 @@ pub(crate) fn run() -> Result<ExitCode> {
         // script republishes it, where bypassing would leave it broken.
         match restore(&action, &action_bytes, &prediction) {
             Ok(Some(restored)) => {
+                // The result was published under this run's archive policy.
+                record_archive_dates(rewrites_archive_dates());
                 record_action_hit(&action, restored.stats, &stats_label());
                 replay_bytes(&restored.stdout, &restored.stderr)?;
                 // A grouped export follows this run's receipt rather than the

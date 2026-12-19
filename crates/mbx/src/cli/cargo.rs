@@ -1236,6 +1236,7 @@ fn seed_target_view(
         arguments,
         &profiles,
         &donors,
+        crate::ar::ArDeterminism::parse(&config.ar_determinism),
     );
     // Any checkout's record will do if the same compiler built it, and the one
     // whose units fit this checkout is the likeliest to be that. This comes
@@ -1247,6 +1248,7 @@ fn seed_target_view(
 
 /// Copy registry build units from the first of `donors` that has them, and
 /// return that checkout.
+#[allow(clippy::too_many_arguments)]
 fn seed_units(
     cargo: &std::ffi::OsStr,
     workspace_root: &Path,
@@ -1255,6 +1257,7 @@ fn seed_units(
     arguments: &[String],
     profiles: &[PathBuf],
     donors: &[crate::target_seed::Donor],
+    archives: crate::ar::ArDeterminism,
 ) -> Option<PathBuf> {
     let lockfile = std::fs::read_to_string(workspace_root.join("Cargo.lock")).ok()?;
     let packages = crate::target_seed::registry_packages(&lockfile);
@@ -1281,7 +1284,7 @@ fn seed_units(
     if !supported {
         return None;
     }
-    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors);
+    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors, archives);
     if let Some(donor) = &outcome.donor {
         crate::session::note(&format!(
             "mbx[target]: copied {} registry build units from {}",

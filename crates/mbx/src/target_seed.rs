@@ -156,6 +156,7 @@ pub(crate) fn seed(
     profiles: &[PathBuf],
     packages: &BTreeSet<String>,
     donors: &[Donor],
+    archives: crate::ar::ArDeterminism,
 ) -> SeedOutcome {
     let mut outcome = SeedOutcome::default();
     let Some(host) = profiles.first() else {
@@ -193,7 +194,7 @@ pub(crate) fn seed(
             if !has_units(&source.join("build")) {
                 continue;
             }
-            match seed_profile(donor, &source, &destination, packages) {
+            match seed_profile(donor, &source, &destination, packages, archives) {
                 Ok(Copied::Units(0) | Copied::Busy) => {}
                 Ok(Copied::Units(units)) => {
                     outcome.units += units;
@@ -326,6 +327,7 @@ fn seed_profile(
     source: &Path,
     destination: &Path,
     packages: &BTreeSet<String>,
+    archives: crate::ar::ArDeterminism,
 ) -> std::io::Result<Copied> {
     let Some(_source_lock) = try_lock(&source.join(".cargo-lock"))? else {
         return Ok(Copied::Busy);
@@ -356,11 +358,15 @@ fn seed_profile(
     } else {
         None
     };
-    // Pinned before any unit is copied, so no copied launcher is ever without
-    // the mbx it starts. A binary that cannot be pinned leaves the profile to
-    // Cargo, as a donor that is busy does.
+    // Pinned before any unit is copied, so a copied launcher finds the mbx it
+    // starts. One that cannot be pinned only makes its launchers run their
+    // build scripts directly.
     #[cfg(mbx_build_script_launcher)]
-    pin_donor_shims(source, destination)?;
+    pin_donor_shims(source, destination);
+    #[cfg(windows)]
+    let rewrites = receiving_archive_dates(archives, destination);
+    #[cfg(not(windows))]
+    let _ = archives;
     let mut units = 0;
     for package in subdirectories(&source.join("build")) {
         let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
@@ -374,6 +380,19 @@ fn seed_profile(
             if !fingerprint.is_dir()
                 || used_since
                     .is_some_and(|since| crate::target_units::last_use(&fingerprint) < since)
+            {
+                continue;
+            }
+            // Cargo takes a copied build-script run as fresh and never runs
+            // it again, so its archives must already be the ones this build's
+            // policy makes; otherwise it is left to run here.
+            #[cfg(windows)]
+            if unit.join("run").is_dir()
+                && rewrites
+                    != Some(
+                        unit.join(crate::build_script::ARCHIVE_DATES_STAMP)
+                            .is_file(),
+                    )
             {
                 continue;
             }
@@ -398,7 +417,7 @@ fn seed_profile(
 /// an identity names one binary, so a slot that already exists already holds
 /// it, and a copied launcher runs the mbx it was written by.
 #[cfg(mbx_build_script_launcher)]
-fn pin_donor_shims(donor_profile: &Path, profile: &Path) -> std::io::Result<()> {
+fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
     use crate::build_script_launcher::SHIMS_DIRECTORY;
 
     let name = format!("mbx{}", std::env::consts::EXE_SUFFIX);
@@ -411,13 +430,29 @@ fn pin_donor_shims(donor_profile: &Path, profile: &Path) -> std::io::Result<()> 
             // Hard-linked where it can be, otherwise copied and published by
             // rename, so an interrupted copy never leaves a partial binary
             // under the name a launcher runs.
-            crate::build_script::install_pinned_binary(
-                &from,
-                &profile.join(SHIMS_DIRECTORY).join(identity).join(&name),
-            )?;
+            let pinned = profile.join(SHIMS_DIRECTORY).join(identity).join(&name);
+            if let Err(error) = crate::build_script::install_pinned_binary(&from, &pinned) {
+                log::debug!("could not pin {}: {error}", pinned.display());
+            }
         }
     }
-    Ok(())
+}
+
+/// Whether build scripts in `profile` will have their archive dates
+/// rewritten, as the shim decides it from Cargo's `PROFILE`. `None` when the
+/// profile's directory does not say which `PROFILE` Cargo passes.
+#[cfg(windows)]
+fn receiving_archive_dates(mode: crate::ar::ArDeterminism, profile: &Path) -> Option<bool> {
+    let already_set = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
+    match profile.file_name().and_then(|name| name.to_str()) {
+        Some(name @ ("debug" | "release")) => {
+            Some(crate::ar::normalizes(mode, Some(name), already_set))
+        }
+        _ if already_set || mode != crate::ar::ArDeterminism::Auto => {
+            Some(crate::ar::normalizes(mode, None, already_set))
+        }
+        _ => None,
+    }
 }
 
 fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {

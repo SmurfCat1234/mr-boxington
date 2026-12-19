@@ -8,7 +8,14 @@ fn seed(
     packages: &BTreeSet<String>,
     donors: &[Donor],
 ) -> SeedOutcome {
-    super::seed(view, Path::new(""), profiles, packages, donors)
+    super::seed(
+        view,
+        Path::new(""),
+        profiles,
+        packages,
+        donors,
+        crate::ar::ArDeterminism::default(),
+    )
 }
 
 const LOCKFILE: &str = r#"
@@ -815,6 +822,7 @@ fn a_lane_is_seeded_from_the_same_lane_in_the_donor() {
         &[PathBuf::from("debug")],
         &registry(),
         &[donor(from.path())],
+        crate::ar::ArDeterminism::default(),
     );
 
     assert_eq!(outcome.units, 1);
@@ -867,9 +875,17 @@ fn symbolic_links_are_recreated_pointing_into_the_copy() {
     );
 }
 
-/// Give `unit` a build script's recorded run: `OUT_DIR` and its stdout.
+/// Give `unit` a build script's recorded run: `OUT_DIR` and its stdout, and
+/// on Windows the record a run under the default `debug` archive policy
+/// leaves beside `OUT_DIR`.
 fn run_output(unit: &Path, out_dir: &Path, stdout: &str) {
     std::fs::create_dir_all(unit.join("run")).unwrap();
+    #[cfg(windows)]
+    std::fs::write(
+        unit.join(crate::build_script::ARCHIVE_DATES_STAMP),
+        "lib-brepro",
+    )
+    .unwrap();
     std::fs::write(
         unit.join("run/root-output"),
         out_dir.to_string_lossy().as_bytes(),
@@ -1499,9 +1515,53 @@ fn seeding_pins_the_donor_binary_under_each_donor_identity() {
     std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
     std::fs::write(&kept, b"already pinned").unwrap();
 
-    pin_donor_shims(&donor, &profile).unwrap();
+    pin_donor_shims(&donor, &profile);
 
     let pinned = profile.join(SHIMS_DIRECTORY).join("new").join(&name);
     assert_eq!(std::fs::read(pinned).unwrap(), b"donor new");
     assert_eq!(std::fs::read(&kept).unwrap(), b"already pinned");
+}
+
+/// Cargo takes a copied build-script run as fresh, so on Windows one is
+/// copied only when its archives carry the dates this build's policy makes:
+/// rewritten for `debug` by default, and as `lib.exe` left them under `off`.
+#[cfg(windows)]
+#[test]
+fn a_build_script_run_is_copied_only_under_its_archive_policy() {
+    use crate::ar::ArDeterminism;
+
+    let from = tempfile::tempdir().unwrap();
+    let profile = from.path().join("debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    let rewritten = unit(&profile, "serde", "1111111111111111");
+    std::fs::create_dir_all(rewritten.join("run")).unwrap();
+    std::fs::write(
+        rewritten.join(crate::build_script::ARCHIVE_DATES_STAMP),
+        "lib-brepro",
+    )
+    .unwrap();
+    let untouched = unit(&profile, "serde", "2222222222222222");
+    std::fs::create_dir_all(untouched.join("run")).unwrap();
+    unit(&profile, "serde", "3333333333333333");
+
+    for (mode, copied, skipped) in [
+        (ArDeterminism::Auto, "1111111111111111", "2222222222222222"),
+        (ArDeterminism::Off, "2222222222222222", "1111111111111111"),
+    ] {
+        let to = tempfile::tempdir().unwrap();
+        super::seed(
+            to.path(),
+            Path::new(""),
+            &[PathBuf::from("debug")],
+            &registry(),
+            &[donor(from.path())],
+            mode,
+        );
+        let build = to.path().join("debug/build/serde");
+        assert!(build.join(copied).is_dir(), "{mode:?}");
+        assert!(!build.join(skipped).exists(), "{mode:?}");
+        // A unit that is not a build-script run is copied either way.
+        assert!(build.join("3333333333333333").is_dir(), "{mode:?}");
+    }
 }
