@@ -1241,7 +1241,7 @@ fn seed_target_view(
         &donors,
         crate::target_seed::ArchivePolicy {
             mode: crate::ar::ArDeterminism::parse(&config.ar_determinism),
-            zero_ar_date: zero_ar_date_set(invocation),
+            zero_ar_date: zero_ar_date_set(invocation, arguments),
         },
     );
     // Any checkout's record will do if the same compiler built it, and the one
@@ -1254,19 +1254,63 @@ fn seed_target_view(
 
 /// Whether the build scripts Cargo runs from `invocation` will find
 /// `ZERO_AR_DATE` set: in mbx's own environment, which Cargo passes on, or in
-/// Cargo's `[env]` table. `None` when Cargo's configuration cannot be read.
-fn zero_ar_date_set(invocation: &Path) -> Option<bool> {
+/// Cargo's `[env]` table, from its configuration files or from `--config` in
+/// `arguments`. `None` when any of those cannot be read.
+fn zero_ar_date_set(invocation: &Path, arguments: &[String]) -> Option<bool> {
     if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
         return Some(true);
     }
-    configured_zero_ar_date(invocation)
+    if cli_zero_ar_date(arguments, invocation)? {
+        return Some(true);
+    }
+    configured_zero_ar_date(invocation, cargo_config2::ResolveOptions::default())
 }
 
-/// Whether Cargo's configuration for `invocation` sets `ZERO_AR_DATE` in its
-/// `[env]` table, forced or not: either way the script finds it set.
-pub(super) fn configured_zero_ar_date(invocation: &Path) -> Option<bool> {
-    let config = cargo_config2::Config::load_with_cwd(invocation).ok()?;
+/// Whether Cargo's configuration files for `invocation` set `ZERO_AR_DATE`
+/// in its `[env]` table, forced or not: either way the script finds it set.
+pub(super) fn configured_zero_ar_date(
+    invocation: &Path,
+    options: cargo_config2::ResolveOptions,
+) -> Option<bool> {
+    let config = cargo_config2::Config::load_with_options(invocation, options).ok()?;
     Some(config.env.contains_key(crate::ar::ZERO_AR_DATE))
+}
+
+/// Whether a `--config` in `arguments`, inline or a file, sets `ZERO_AR_DATE`
+/// in Cargo's `[env]` table. `None` when one cannot be read: a file that is
+/// missing or not TOML, one that includes others, or an inline value naming
+/// it that is not TOML.
+pub(super) fn cli_zero_ar_date(arguments: &[String], cwd: &Path) -> Option<bool> {
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
+    let mut set = false;
+    while let Some(argument) = arguments.next() {
+        let value = if argument == "--config" {
+            arguments.next()?.as_str()
+        } else if let Some(value) = argument.strip_prefix("--config=") {
+            value
+        } else {
+            continue;
+        };
+        let config = if let Some((key, value)) = value.split_once('=') {
+            match toml::from_str::<toml::Value>(&format!("{key} = {value}")) {
+                Ok(config) => config,
+                Err(_) if key.contains(crate::ar::ZERO_AR_DATE) => return None,
+                Err(_) => continue,
+            }
+        } else {
+            let config: toml::Value =
+                toml::from_str(&std::fs::read_to_string(cwd.join(value)).ok()?).ok()?;
+            if config.get("include").is_some() {
+                return None;
+            }
+            config
+        };
+        set |= config
+            .get("env")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|env| env.contains_key(crate::ar::ZERO_AR_DATE));
+    }
+    Some(set)
 }
 
 /// Copy registry build units from the first of `donors` that has them, and

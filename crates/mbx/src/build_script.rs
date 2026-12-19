@@ -553,8 +553,14 @@ fn apply_ar_determinism(command: &mut Command) {
 ///
 /// Returns whether every archive now has the dates the policy promises, so a
 /// run whose rewrite failed is not published under a key that says it did.
-fn normalize_out_dir_archives() -> bool {
+/// `carried` is what [`start_archive_dates`] found: under a policy that does
+/// not rewrite, archives an earlier run rewrote may still be there, and then
+/// nothing is promised.
+fn normalize_out_dir_archives(carried: bool) -> bool {
     if !rewrites_archive_dates() {
+        if carried {
+            return false;
+        }
         record_archive_dates(Some(false));
         return true;
     }
@@ -591,6 +597,53 @@ pub(crate) const ARCHIVES_REWRITTEN: &str = "rewritten";
 /// The archives keep the dates `lib.exe` wrote.
 pub(crate) const ARCHIVES_UNTOUCHED: &str = "untouched";
 
+/// Clear the record of `OUT_DIR`'s archive dates before the script can
+/// change `OUT_DIR`, and say whether `OUT_DIR` may already hold archives an
+/// earlier run rewrote while this run will not rewrite them.
+///
+/// A script can keep an archive from an earlier run. Recorded or published as
+/// this run's own, such an archive would pass rewritten bytes off as the
+/// dates `lib.exe` writes. Only a record of untouched archives rules that
+/// out; with none, any archive that already has reproducible dates may be
+/// one. Archives that change no dates are not looked at at all.
+fn start_archive_dates() -> bool {
+    let carried = cfg!(windows)
+        && !rewrites_archive_dates()
+        && archive_dates_stamp()
+            .and_then(|stamp| std::fs::read_to_string(stamp).ok())
+            .as_deref()
+            != Some(ARCHIVES_UNTOUCHED)
+        && std::env::var_os("OUT_DIR")
+            .is_some_and(|out_dir| may_hold_rewritten_archives(Path::new(&out_dir)));
+    record_archive_dates(None);
+    carried
+}
+
+/// Whether some archive below `out_dir` already has the dates mbx writes, or
+/// `out_dir` exists but cannot be read.
+fn may_hold_rewritten_archives(out_dir: &Path) -> bool {
+    if !out_dir.exists() {
+        return false;
+    }
+    let Ok(files) = walk_files(out_dir) else {
+        return true;
+    };
+    files.iter().any(|path| {
+        std::fs::File::open(path)
+            .and_then(|mut file| {
+                let length = file.metadata()?.len();
+                crate::ar::member_dates_to_rewrite(&mut file, length)
+            })
+            .map_or(true, |dates| dates.is_some_and(|dates| dates.is_empty()))
+    })
+}
+
+/// The file [`ARCHIVE_DATES_STAMP`] names for this run's `OUT_DIR`.
+fn archive_dates_stamp() -> Option<PathBuf> {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR")?);
+    Some(out_dir.parent()?.join(ARCHIVE_DATES_STAMP))
+}
+
 /// Record beside `OUT_DIR` which dates its archives carry, or with `None`
 /// remove the record, as every run does before it can change `OUT_DIR`.
 /// Windows only, where the rewrite happens.
@@ -598,10 +651,7 @@ fn record_archive_dates(rewritten: Option<bool>) {
     if !cfg!(windows) {
         return;
     }
-    let Some(stamp) = std::env::var_os("OUT_DIR")
-        .map(PathBuf::from)
-        .and_then(|out_dir| Some(out_dir.parent()?.join(ARCHIVE_DATES_STAMP)))
-    else {
+    let Some(stamp) = archive_dates_stamp() else {
         return;
     };
     match rewritten {
@@ -696,7 +746,7 @@ pub(crate) fn start_timing() -> Option<crate::phase_timing::Invocation> {
 
 /// Run the preserved program without consulting the cache.
 pub(crate) fn run_real() -> ExitCode {
-    record_archive_dates(None);
+    let carried = start_archive_dates();
     let Some(invoked) = session::build_script_invocation_path() else {
         return ExitCode::FAILURE;
     };
@@ -713,7 +763,7 @@ pub(crate) fn run_real() -> ExitCode {
             if status.success() {
                 // Nothing is published from here, so a failure has only
                 // been reported.
-                let _ = normalize_out_dir_archives();
+                let _ = normalize_out_dir_archives(carried);
             }
             crate::materialize::exit_code(status)
         }
@@ -726,7 +776,7 @@ pub(crate) fn run_real() -> ExitCode {
 
 pub(crate) fn run() -> Result<ExitCode> {
     // Whatever the last run recorded no longer holds once this one starts.
-    record_archive_dates(None);
+    let carried = start_archive_dates();
     let invoked = session::build_script_invocation_path()
         .ok_or_else(|| eyre::eyre!("build-script shim has no argv0"))?;
     let real = session::find_build_script_real_path(&invoked)
@@ -806,7 +856,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     if !output.status.success() {
         return Ok(crate::materialize::exit_code(output.status));
     }
-    let archives_normalized = normalize_out_dir_archives();
+    let archives_normalized = normalize_out_dir_archives(carried);
 
     let caching = (|| -> Result<()> {
         if !archives_normalized {
@@ -2857,6 +2907,33 @@ mod tests {
         // Already rewritten: nothing left to change.
         normalize_archive_dates(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    /// Before a run that will not rewrite archive dates, an archive that
+    /// already has them may be one an earlier run rewrote.
+    #[test]
+    fn archives_an_earlier_run_rewrote_are_noticed() {
+        let directory = tempfile::tempdir().unwrap();
+        let out_dir = directory.path().join("out");
+        assert!(!may_hold_rewritten_archives(&out_dir));
+        std::fs::create_dir_all(out_dir.join("lib")).unwrap();
+        std::fs::write(out_dir.join("x.o"), b"object").unwrap();
+        let archive = |date: &str| {
+            let mut archive = b"!<arch>\n".to_vec();
+            archive.extend(
+                format!(
+                    "{:<16}{date:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    "a.obj/", "0", "0", "644", 4
+                )
+                .into_bytes(),
+            );
+            archive.extend(b"abcd");
+            archive
+        };
+        std::fs::write(out_dir.join("lib/x.lib"), archive("1797651636")).unwrap();
+        assert!(!may_hold_rewritten_archives(&out_dir));
+        std::fs::write(out_dir.join("lib/y.lib"), archive("-1")).unwrap();
+        assert!(may_hold_rewritten_archives(&out_dir));
     }
 
     #[test]

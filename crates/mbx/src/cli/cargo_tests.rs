@@ -1471,14 +1471,65 @@ fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
 #[test]
 fn zero_ar_date_in_cargo_env_is_seen() {
     let directory = tempfile::tempdir().unwrap();
-    assert_eq!(configured_zero_ar_date(directory.path()), Some(false));
+    // A Cargo home of its own, so the developer's configuration stays out.
+    let home = tempfile::tempdir().unwrap();
+    let configured = || {
+        configured_zero_ar_date(
+            directory.path(),
+            cargo_config2::ResolveOptions::default().cargo_home(home.path().to_path_buf()),
+        )
+    };
+    assert_eq!(configured(), Some(false));
     std::fs::create_dir(directory.path().join(".cargo")).unwrap();
     std::fs::write(
         directory.path().join(".cargo/config.toml"),
         "[env]\nZERO_AR_DATE = \"1\"\n",
     )
     .unwrap();
-    assert_eq!(configured_zero_ar_date(directory.path()), Some(true));
+    assert_eq!(configured(), Some(true));
     std::fs::write(directory.path().join(".cargo/config.toml"), "[env\n").unwrap();
-    assert_eq!(configured_zero_ar_date(directory.path()), None);
+    assert_eq!(configured(), None);
+}
+
+/// `--config` sets `[env]` as well, inline or through a file.
+#[test]
+fn zero_ar_date_in_a_config_argument_is_seen() {
+    let directory = tempfile::tempdir().unwrap();
+    let arguments = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let cli = |list: &[&str]| cli_zero_ar_date(&arguments(list), directory.path());
+
+    assert_eq!(cli(&["build"]), Some(false));
+    assert_eq!(cli(&["build", "--config", "build.jobs=2"]), Some(false));
+    assert_eq!(
+        cli(&["build", "--config", "env.ZERO_AR_DATE=\"1\""]),
+        Some(true)
+    );
+    assert_eq!(
+        cli(&[
+            "build",
+            "--config=env.ZERO_AR_DATE={ value = \"1\", force = true }"
+        ]),
+        Some(true)
+    );
+    assert_eq!(cli(&["build", "--config", "env.ZERO_AR_DATE=1 1"]), None);
+
+    std::fs::write(
+        directory.path().join("extra.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(cli(&["build", "--config", "extra.toml"]), Some(true));
+    std::fs::write(
+        directory.path().join("other.toml"),
+        "[env]\nOTHER = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(cli(&["build", "--config", "other.toml"]), Some(false));
+    std::fs::write(
+        directory.path().join("included.toml"),
+        "include = [\"x.toml\"]\n",
+    )
+    .unwrap();
+    assert_eq!(cli(&["build", "--config", "included.toml"]), None);
+    assert_eq!(cli(&["build", "--config", "missing.toml"]), None);
 }
