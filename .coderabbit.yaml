@@ -1,0 +1,7 @@
+# Fork-only: review pull requests that target fork-ci (the test base for upstream PRs).
+reviews:
+  request_changes_workflow: true
+  auto_review:
+    enabled: true
+    base_branches:
+      - "fork-ci"
