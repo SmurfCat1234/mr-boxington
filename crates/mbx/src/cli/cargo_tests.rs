@@ -1280,6 +1280,207 @@ fn a_compiler_named_in_cargo_configuration_is_left_to_cargo() {
 }
 
 #[test]
+fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
+    const ISOLATED_ENV: &str = "MBX_TEST_ISOLATED_CONFIGURED_RUSTC";
+    if std::env::var_os(ISOLATED_ENV).is_none() {
+        // The host's Cargo config and environment can name a compiler too.
+        let cargo_home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::cargo_tests::the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host",
+            ])
+            .env(ISOLATED_ENV, "1")
+            .env("CARGO_HOME", cargo_home.path())
+            .env_remove("RUSTC")
+            .env_remove("CARGO_BUILD_RUSTC")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated test process failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let arguments = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+    };
+    let none = std::collections::BTreeMap::new();
+    assert_eq!(
+        configured_rustc(root, &arguments(&["build"]), &none),
+        Ok(None)
+    );
+
+    // A bare name stays a name; a path is read from where Cargo runs.
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&["--config", "build.rustc='gnu-rustc'", "build"]),
+            &none
+        ),
+        Ok(Some(PathBuf::from("gnu-rustc")))
+    );
+    std::fs::create_dir_all(root.join("project")).unwrap();
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&["-C", "project", "--config=build.rustc='bin/rustc'", "build"]),
+            &none
+        ),
+        Ok(Some(root.join("project").join("bin/rustc")))
+    );
+    // The last value wins, and other keys do not count.
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&[
+                "--config",
+                "build.rustc='first'",
+                "--config",
+                "build.rustc='second'",
+                "--config",
+                "build.jobs=2",
+                "build",
+            ]),
+            &none
+        ),
+        Ok(Some(PathBuf::from("second")))
+    );
+
+    // CARGO_BUILD_RUSTC wins over a configuration file, a `--config` over both.
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\nrustc = \"from-file\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        configured_rustc(root, &arguments(&["build"]), &none),
+        Ok(Some(PathBuf::from("from-file")))
+    );
+    let environment =
+        std::collections::BTreeMap::from([("CARGO_BUILD_RUSTC".to_owned(), "from-env".to_owned())]);
+    assert_eq!(
+        configured_rustc(root, &arguments(&["build"]), &environment),
+        Ok(Some(PathBuf::from("from-env")))
+    );
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&["--config", "build.rustc='from-cli'", "build"]),
+            &environment
+        ),
+        Ok(Some(PathBuf::from("from-cli")))
+    );
+
+    // A file named by `--config` that could set it leaves the choice unknown,
+    // as does one that cannot be read.
+    std::fs::write(root.join("compiler.toml"), "[build]\nrustc = \"rustc\"\n").unwrap();
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&["--config=compiler.toml", "build"]),
+            &none
+        ),
+        Err(UnknownRustc)
+    );
+    assert_eq!(
+        configured_rustc(root, &arguments(&["--config=missing.toml", "build"]), &none),
+        Err(UnknownRustc)
+    );
+    // A value after such a file overrides it, and one before it does not.
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&[
+                "--config=compiler.toml",
+                "--config",
+                "build.rustc='after'",
+                "build"
+            ]),
+            &none
+        ),
+        Ok(Some(PathBuf::from("after")))
+    );
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&[
+                "--config",
+                "build.rustc='before'",
+                "--config=compiler.toml",
+                "build"
+            ]),
+            &none
+        ),
+        Err(UnknownRustc)
+    );
+    // Configuration files are read where `-C` points Cargo.
+    std::fs::create_dir_all(root.join("elsewhere/.cargo")).unwrap();
+    std::fs::write(
+        root.join("elsewhere/.cargo/config.toml"),
+        "[build]\nrustc = \"from-elsewhere\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        configured_rustc(root, &arguments(&["-C", "elsewhere", "build"]), &none),
+        Ok(Some(PathBuf::from("from-elsewhere")))
+    );
+    // A configuration file that includes another could select any compiler,
+    // unless CARGO_BUILD_RUSTC or a `--config` value settles it first.
+    std::fs::create_dir_all(root.join("including/.cargo")).unwrap();
+    std::fs::write(
+        root.join("including/.cargo/config.toml"),
+        "include = [\"gnu.toml\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("including/.cargo/gnu.toml"),
+        "[build]\nrustc = \"gnu-rustc\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        configured_rustc(root, &arguments(&["-C", "including", "build"]), &none),
+        Err(UnknownRustc)
+    );
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&["-C", "including", "build"]),
+            &environment
+        ),
+        Ok(Some(PathBuf::from("from-env")))
+    );
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&[
+                "-C",
+                "including",
+                "--config",
+                "build.rustc='from-cli'",
+                "build"
+            ]),
+            &none
+        ),
+        Ok(Some(PathBuf::from("from-cli")))
+    );
+    std::fs::write(root.join("jobs.toml"), "[build]\njobs = 2\n").unwrap();
+    assert_eq!(
+        configured_rustc(root, &arguments(&["--config=jobs.toml", "build"]), &none),
+        Ok(Some(PathBuf::from("from-file")))
+    );
+}
+
+#[test]
 fn aliases_cannot_introduce_a_compiler_argument_separator() {
     const CHILD: &str = "MBX_TEST_ALIAS_SEPARATOR_CHILD";
     if std::env::var_os(CHILD).is_some() {

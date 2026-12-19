@@ -1005,6 +1005,7 @@ fn isolated_cargo_command(
         .env_remove("TARGET_CXX")
         .env_remove("MBX_REAL_CC")
         .env_remove("MBX_REAL_CXX")
+        .env_remove("MBX_REAL_CC_ENVIRONMENT")
         .env_remove("MBX_SOCKET")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")

@@ -622,18 +622,46 @@ fn normalize_cargo_target(target: &str, cargo_arguments: &[String]) -> Result<St
 }
 
 fn rustc_command(cargo_arguments: &[String]) -> Command {
-    let mut command = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-    if let Some(toolchain) = cargo_arguments
+    let toolchain = cargo_arguments
         .first()
-        .filter(|argument| argument.starts_with('+'))
-    {
-        command.arg(toolchain);
+        .filter(|argument| argument.starts_with('+'));
+    rustc_command_for(None, toolchain.map(String::as_str))
+}
+
+/// The compiler a build runs: `rustc` when the caller already resolved it,
+/// otherwise `RUSTC` or rustup's `rustc`, under a `+toolchain` when one was
+/// given. The toolchain goes in `RUSTUP_TOOLCHAIN`, as `cargo +toolchain`
+/// passes it on, so a compiler that is not rustup's proxy ignores it rather
+/// than reading it as an input file.
+fn rustc_command_for(rustc: Option<&Path>, toolchain: Option<&str>) -> Command {
+    let mut command = match rustc {
+        Some(rustc) => Command::new(rustc),
+        None => Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())),
+    };
+    if let Some(toolchain) = toolchain {
+        command.env(
+            "RUSTUP_TOOLCHAIN",
+            toolchain.strip_prefix('+').unwrap_or(toolchain),
+        );
     }
     command
 }
 
-fn host_target(cargo_arguments: &[String]) -> Option<String> {
-    let output = rustc_command(cargo_arguments).arg("-vV").output().ok()?;
+pub(crate) fn host_target(cargo_arguments: &[String]) -> Option<String> {
+    host_target_of(rustc_command(cargo_arguments))
+}
+
+/// The host of the compiler a build selected, as [`rustc_command_for`] runs it.
+#[cfg(windows)]
+pub(crate) fn selected_host_target(
+    rustc: Option<&Path>,
+    toolchain: Option<&str>,
+) -> Option<String> {
+    host_target_of(rustc_command_for(rustc, toolchain))
+}
+
+fn host_target_of(mut rustc: Command) -> Option<String> {
+    let output = rustc.arg("-vV").output().ok()?;
     String::from_utf8(output.stdout)
         .ok()?
         .lines()
@@ -656,6 +684,18 @@ fn executable_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toolchain_reaches_any_compiler_as_rustup_toolchain() {
+        let command = rustc_command_for(Some(Path::new("custom-rustc")), Some("+nightly"));
+        assert_eq!(command.get_program(), "custom-rustc");
+        assert_eq!(command.get_args().count(), 0);
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "RUSTUP_TOOLCHAIN" && value == Some(std::ffi::OsStr::new("nightly"))
+        }));
+        let command = rustc_command_for(Some(Path::new("custom-rustc")), None);
+        assert!(command.get_envs().next().is_none());
+    }
 
     #[test]
     fn parses_profiles_without_reading_program_arguments() {
