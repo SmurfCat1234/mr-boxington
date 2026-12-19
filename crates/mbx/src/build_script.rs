@@ -555,14 +555,13 @@ fn apply_ar_determinism(command: &mut Command) {
 /// run whose rewrite failed is not published under a key that says it did.
 fn normalize_out_dir_archives() -> bool {
     if !rewrites_archive_dates() {
-        record_archive_dates(false);
+        record_archive_dates(Some(false));
         return true;
     }
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
         return true;
     };
     let Ok(files) = walk_files(&out_dir) else {
-        record_archive_dates(false);
         return false;
     };
     let mut normalized = true;
@@ -575,20 +574,27 @@ fn normalize_out_dir_archives() -> bool {
             ));
         }
     }
-    record_archive_dates(normalized);
+    if normalized {
+        record_archive_dates(Some(true));
+    }
     normalized
 }
 
-/// The file beside `OUT_DIR` that says its archives carry the dates
-/// `lib.exe /Brepro` writes. Seeding reads it, so a unit Cargo will take as
-/// fresh is copied only into a build whose policy would have made the same
-/// archives.
+/// The file beside `OUT_DIR` that says which dates its archives carry:
+/// [`ARCHIVES_REWRITTEN`] or [`ARCHIVES_UNTOUCHED`]. Seeding reads it, so a
+/// unit Cargo will take as fresh is copied only into a build whose policy
+/// would have made the same archives. Without it, nothing is known: the
+/// script failed, its rewrite did, or it never ran through mbx.
 pub(crate) const ARCHIVE_DATES_STAMP: &str = "mbx-archive-dates";
+/// Every archive has the dates `lib.exe /Brepro` writes.
+pub(crate) const ARCHIVES_REWRITTEN: &str = "rewritten";
+/// The archives keep the dates `lib.exe` wrote.
+pub(crate) const ARCHIVES_UNTOUCHED: &str = "untouched";
 
-/// Record beside `OUT_DIR` whether its archives had their dates rewritten.
-/// Windows only, where the rewrite happens; a run under another policy
-/// removes an earlier record.
-fn record_archive_dates(rewritten: bool) {
+/// Record beside `OUT_DIR` which dates its archives carry, or with `None`
+/// remove the record, as every run does before it can change `OUT_DIR`.
+/// Windows only, where the rewrite happens.
+fn record_archive_dates(rewritten: Option<bool>) {
     if !cfg!(windows) {
         return;
     }
@@ -598,10 +604,10 @@ fn record_archive_dates(rewritten: bool) {
     else {
         return;
     };
-    if rewritten {
-        let _ = std::fs::write(stamp, "lib-brepro");
-    } else {
-        let _ = std::fs::remove_file(stamp);
+    match rewritten {
+        Some(true) => drop(std::fs::write(stamp, ARCHIVES_REWRITTEN)),
+        Some(false) => drop(std::fs::write(stamp, ARCHIVES_UNTOUCHED)),
+        None => drop(std::fs::remove_file(stamp)),
     }
 }
 
@@ -690,6 +696,7 @@ pub(crate) fn start_timing() -> Option<crate::phase_timing::Invocation> {
 
 /// Run the preserved program without consulting the cache.
 pub(crate) fn run_real() -> ExitCode {
+    record_archive_dates(None);
     let Some(invoked) = session::build_script_invocation_path() else {
         return ExitCode::FAILURE;
     };
@@ -718,6 +725,8 @@ pub(crate) fn run_real() -> ExitCode {
 }
 
 pub(crate) fn run() -> Result<ExitCode> {
+    // Whatever the last run recorded no longer holds once this one starts.
+    record_archive_dates(None);
     let invoked = session::build_script_invocation_path()
         .ok_or_else(|| eyre::eyre!("build-script shim has no argv0"))?;
     let real = session::find_build_script_real_path(&invoked)
@@ -749,7 +758,7 @@ pub(crate) fn run() -> Result<ExitCode> {
         match restore(&action, &action_bytes, &prediction) {
             Ok(Some(restored)) => {
                 // The result was published under this run's archive policy.
-                record_archive_dates(rewrites_archive_dates());
+                record_archive_dates(Some(rewrites_archive_dates()));
                 record_action_hit(&action, restored.stats, &stats_label());
                 replay_bytes(&restored.stdout, &restored.stderr)?;
                 // A grouped export follows this run's receipt rather than the

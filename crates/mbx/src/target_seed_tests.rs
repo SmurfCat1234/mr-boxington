@@ -883,7 +883,7 @@ fn run_output(unit: &Path, out_dir: &Path, stdout: &str) {
     #[cfg(windows)]
     std::fs::write(
         unit.join(crate::build_script::ARCHIVE_DATES_STAMP),
-        "lib-brepro",
+        crate::build_script::ARCHIVES_REWRITTEN,
     )
     .unwrap();
     std::fs::write(
@@ -1523,26 +1523,31 @@ fn seeding_pins_the_donor_binary_under_each_donor_identity() {
 }
 
 /// Cargo takes a copied build-script run as fresh, so on Windows one is
-/// copied only when its archives carry the dates this build's policy makes:
-/// rewritten for `debug` by default, and as `lib.exe` left them under `off`.
+/// copied only when its run recorded the archive dates this build's policy
+/// makes: rewritten for `debug` by default, as `lib.exe` left them under
+/// `off`. A run that recorded nothing (it failed, or its rewrite did) is
+/// never copied.
 #[cfg(windows)]
 #[test]
 fn a_build_script_run_is_copied_only_under_its_archive_policy() {
     use crate::ar::ArDeterminism;
+    use crate::build_script::{ARCHIVE_DATES_STAMP, ARCHIVES_REWRITTEN, ARCHIVES_UNTOUCHED};
 
     let from = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
-    let rewritten = unit(&profile, "serde", "1111111111111111");
-    std::fs::create_dir_all(rewritten.join("run")).unwrap();
-    std::fs::write(
-        rewritten.join(crate::build_script::ARCHIVE_DATES_STAMP),
-        "lib-brepro",
-    )
-    .unwrap();
-    let untouched = unit(&profile, "serde", "2222222222222222");
-    std::fs::create_dir_all(untouched.join("run")).unwrap();
+    for (hash, recorded) in [
+        ("1111111111111111", Some(ARCHIVES_REWRITTEN)),
+        ("2222222222222222", Some(ARCHIVES_UNTOUCHED)),
+        ("4444444444444444", None),
+    ] {
+        let run = unit(&profile, "serde", hash);
+        std::fs::create_dir_all(run.join("run")).unwrap();
+        if let Some(recorded) = recorded {
+            std::fs::write(run.join(ARCHIVE_DATES_STAMP), recorded).unwrap();
+        }
+    }
     unit(&profile, "serde", "3333333333333333");
 
     for (mode, copied, skipped) in [
@@ -1561,6 +1566,7 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
         let build = to.path().join("debug/build/serde");
         assert!(build.join(copied).is_dir(), "{mode:?}");
         assert!(!build.join(skipped).exists(), "{mode:?}");
+        assert!(!build.join("4444444444444444").exists(), "{mode:?}");
         // A unit that is not a build-script run is copied either way.
         assert!(build.join("3333333333333333").is_dir(), "{mode:?}");
     }

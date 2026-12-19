@@ -388,11 +388,7 @@ fn seed_profile(
             // policy makes; otherwise it is left to run here.
             #[cfg(windows)]
             if unit.join("run").is_dir()
-                && rewrites
-                    != Some(
-                        unit.join(crate::build_script::ARCHIVE_DATES_STAMP)
-                            .is_file(),
-                    )
+                && (rewrites.is_none() || recorded_archive_dates(&unit) != rewrites)
             {
                 continue;
             }
@@ -435,6 +431,19 @@ fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
                 log::debug!("could not pin {}: {error}", pinned.display());
             }
         }
+    }
+}
+
+/// Which dates the archives of a build-script run in `unit` carry, as its
+/// run recorded them: `None` when nothing was recorded.
+#[cfg(windows)]
+fn recorded_archive_dates(unit: &Path) -> Option<bool> {
+    let recorded =
+        std::fs::read_to_string(unit.join(crate::build_script::ARCHIVE_DATES_STAMP)).ok()?;
+    match recorded.as_str() {
+        crate::build_script::ARCHIVES_REWRITTEN => Some(true),
+        crate::build_script::ARCHIVES_UNTOUCHED => Some(false),
+        _ => None,
     }
 }
 
