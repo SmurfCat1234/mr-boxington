@@ -594,8 +594,12 @@ fn normalize_archive_dates(path: &Path) -> std::io::Result<()> {
 
     let mut signature = [0_u8; crate::ar::ARCHIVE_MAGIC.len()];
     let mut file = std::fs::File::open(path)?;
-    if file.read_exact(&mut signature).is_err() || signature != crate::ar::ARCHIVE_MAGIC {
-        return Ok(());
+    match file.read_exact(&mut signature) {
+        // Shorter than the signature: not an archive.
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(()) if signature != crate::ar::ARCHIVE_MAGIC => return Ok(()),
+        Ok(()) => {}
     }
     let mut bytes = signature.to_vec();
     file.read_to_end(&mut bytes)?;
@@ -2765,6 +2769,19 @@ fn restore_symlink(_: &str, _: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    /// A file that is too short to hold the signature is not an archive, but
+    /// one that cannot be read is an error, so the run is not published under
+    /// a key that says its archives were rewritten.
+    #[test]
+    fn archive_dates_tell_a_short_file_from_an_unreadable_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let short = directory.path().join("short.lib");
+        std::fs::write(&short, b"!<ar").unwrap();
+        normalize_archive_dates(&short).unwrap();
+        assert_eq!(std::fs::read(&short).unwrap(), b"!<ar");
+        assert!(normalize_archive_dates(directory.path()).is_err());
+    }
 
     /// The prediction payloads that clients of the current manifest
     /// generation write. Released clients read only the first generation and
