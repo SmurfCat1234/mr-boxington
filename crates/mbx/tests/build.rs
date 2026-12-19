@@ -269,6 +269,16 @@ fn write_project(directory: &Path) {
     write_named_project(directory, "fixture");
 }
 
+/// `RUSTFLAGS` naming a plain (`all`) search path in `directory`, as an
+/// untyped `cargo:rustc-link-search` gives. An `extern crate` item could
+/// load a proc macro from it, so mbx keys a library compiled with it on its
+/// build script's watched contents, as it does one with externs.
+fn crate_search_path(directory: &Path) -> String {
+    let crates = directory.join("crates");
+    std::fs::create_dir_all(&crates).unwrap();
+    format!("-L{}", crates.display())
+}
+
 /// Write the fixture under `name`.
 ///
 /// The name reaches the lockfile, and the lockfile is what the build identity
@@ -5751,9 +5761,13 @@ pub fn embed(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
 /// Watching the package root must retain successful rustc outputs even when
 /// compilation writes into a default or custom target directory inside it.
+///
+/// A crate search path lets the library load a proc macro, so the watched
+/// tree stays in its key and overlaps the outputs. Without one, rustc's
+/// dep-info alone keys the library, and the overlap no longer matters.
 #[test]
 fn build_script_watching_compiler_outputs_keeps_successful_results() {
-    for custom_target in [false, true] {
+    for (custom_target, proc_macros) in [(false, true), (true, true), (false, false)] {
         let store = tempfile::tempdir().unwrap();
         let reports = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -5767,6 +5781,11 @@ fn build_script_watching_compiler_outputs_keeps_successful_results() {
             .path()
             .join(if custom_target { "artifacts" } else { "target" });
         let target_name = target.to_str().unwrap();
+        let crates = crate_search_path(project.path());
+        let mut settings = vec![("MBX_INCREMENTAL", "0"), ("CARGO_TARGET_DIR", target_name)];
+        if proc_macros {
+            settings.push(("RUSTFLAGS", crates.as_str()));
+        }
         for run in ["first", "second"] {
             if run == "second" {
                 std::fs::write(project.path().join("src/lib.rs"), "pub fn changed() {}\n").unwrap();
@@ -5776,15 +5795,16 @@ fn build_script_watching_compiler_outputs_keeps_successful_results() {
                 store.path(),
                 &reports.path().join(format!("{run}.json")),
                 &["build", "--offline"],
-                &[("MBX_INCREMENTAL", "0"), ("CARGO_TARGET_DIR", target_name)],
+                &settings,
             );
             assert!(fixture_rlib_exists(&target.join("debug")));
-            assert!(
-                stats["bypasses"]["build-script-input-overlaps-outputs"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    > 0,
-                "overlap should have a specific bypass reason: {stats}\n{stderr}"
+            let overlaps = stats["bypasses"]["build-script-input-overlaps-outputs"]
+                .as_u64()
+                .unwrap_or(0);
+            assert_eq!(
+                overlaps > 0,
+                proc_macros,
+                "overlap should have a specific bypass reason only when the watched tree is keyed: {stats}\n{stderr}"
             );
             assert!(
                 stats["bypasses"].get("other").is_none(),
@@ -9525,7 +9545,10 @@ exit "$status"
     permissions.set_mode(0o755);
     std::fs::set_permissions(&wrapper, permissions).unwrap();
     let rustc = which::which("rustc").unwrap();
+    // Without a possible proc macro the package tree would not be keyed.
+    let crates = crate_search_path(project.path());
     let settings = [
+        ("RUSTFLAGS", crates.as_str()),
         ("MBX_INCREMENTAL", "0"),
         // Stored without state, so verification has a result to audit.
         ("MBX_SHARED_INCREMENTAL", "0"),
