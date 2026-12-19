@@ -1487,6 +1487,12 @@ fn zero_ar_date_in_cargo_env_is_seen() {
     )
     .unwrap();
     assert_eq!(configured(), Some(true));
+    std::fs::write(
+        directory.path().join(".cargo/config.toml"),
+        "[env]\nZero_Ar_Date = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(configured(), Some(cfg!(windows)));
     std::fs::write(directory.path().join(".cargo/config.toml"), "[env\n").unwrap();
     assert_eq!(configured(), None);
 }
@@ -1512,6 +1518,11 @@ fn zero_ar_date_in_a_config_argument_is_seen() {
         Some(true)
     );
     assert_eq!(cli(&["build", "--config", "env.ZERO_AR_DATE=1 1"]), None);
+    // Windows looks environment names up without regard to case.
+    assert_eq!(
+        cli(&["build", "--config", "env.zero_ar_date=\"1\""]),
+        Some(cfg!(windows))
+    );
 
     std::fs::write(
         directory.path().join("extra.toml"),

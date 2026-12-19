@@ -1275,7 +1275,18 @@ pub(super) fn configured_zero_ar_date(
     options: cargo_config2::ResolveOptions,
 ) -> Option<bool> {
     let config = cargo_config2::Config::load_with_options(invocation, options).ok()?;
-    Some(config.env.contains_key(crate::ar::ZERO_AR_DATE))
+    Some(config.env.keys().any(|name| names_zero_ar_date(name)))
+}
+
+/// Whether an environment variable `name` is `ZERO_AR_DATE` as a build
+/// script will look it up: without regard to case on Windows, where
+/// environment names are case-insensitive.
+fn names_zero_ar_date(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(crate::ar::ZERO_AR_DATE)
+    } else {
+        name == crate::ar::ZERO_AR_DATE
+    }
 }
 
 /// Whether a `--config` in `arguments`, inline or a file, sets `ZERO_AR_DATE`
@@ -1296,7 +1307,9 @@ pub(super) fn cli_zero_ar_date(arguments: &[String], cwd: &Path) -> Option<bool>
         let config = if let Some((key, value)) = value.split_once('=') {
             match toml::from_str::<toml::Value>(&format!("{key} = {value}")) {
                 Ok(config) => config,
-                Err(_) if key.contains(crate::ar::ZERO_AR_DATE) => return None,
+                Err(_) if key.to_ascii_uppercase().contains(crate::ar::ZERO_AR_DATE) => {
+                    return None;
+                }
                 Err(_) => continue,
             }
         } else {
@@ -1310,7 +1323,7 @@ pub(super) fn cli_zero_ar_date(arguments: &[String], cwd: &Path) -> Option<bool>
         set |= config
             .get("env")
             .and_then(toml::Value::as_table)
-            .is_some_and(|env| env.contains_key(crate::ar::ZERO_AR_DATE));
+            .is_some_and(|env| env.keys().any(|name| names_zero_ar_date(name)));
     }
     Some(set)
 }

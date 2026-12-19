@@ -603,18 +603,20 @@ pub(crate) const ARCHIVES_UNTOUCHED: &str = "untouched";
 ///
 /// A script can keep an archive from an earlier run. Recorded or published as
 /// this run's own, such an archive would pass rewritten bytes off as the
-/// dates `lib.exe` writes. That is only possible when the last run recorded
-/// rewritten archives and one of them still carries the date the rewrite
-/// writes; archives a deterministic archiver dated `0` are not mistaken for
-/// them. The record is then kept, so the next run that does not rewrite
-/// either knows the same, until the script replaces those archives.
+/// dates `lib.exe` writes. Unless the last run recorded untouched archives,
+/// any archive that still carries the date the rewrite writes may be one,
+/// whether the last run recorded a rewrite or recorded nothing (a rewrite
+/// that failed part way leaves no record). Archives a deterministic archiver
+/// dated `0` are not mistaken for them. The record is then kept, so the next
+/// run that does not rewrite either knows the same, until the script
+/// replaces those archives.
 fn start_archive_dates() -> bool {
     let carried = cfg!(windows)
         && !rewrites_archive_dates()
         && archive_dates_stamp()
             .and_then(|stamp| std::fs::read_to_string(stamp).ok())
             .as_deref()
-            == Some(ARCHIVES_REWRITTEN)
+            != Some(ARCHIVES_UNTOUCHED)
         && std::env::var_os("OUT_DIR")
             .is_some_and(|out_dir| may_hold_rewritten_archives(Path::new(&out_dir)));
     if !carried {
