@@ -236,6 +236,27 @@ fn only_a_library_without_externs_runs_no_proc_macro() {
         "--crate-type=lib",
         "--extern=derive=derive.dll"
     ])));
+    // Cargo's own search paths hold no crate an `extern crate` can name.
+    assert!(runs_no_proc_macro(&arguments(&[
+        "--crate-type",
+        "lib",
+        "-L",
+        "dependency=target/debug/deps",
+        "-Lnative=out",
+        "-L",
+        "framework=frameworks"
+    ])));
+    // A plain or `crate` search path can supply a proc macro to `extern crate`.
+    for search in ["out", "all=out", "crate=out", "C:\\libs"] {
+        assert!(
+            !runs_no_proc_macro(&arguments(&["--crate-type", "lib", "-L", search])),
+            "{search}"
+        );
+        assert!(
+            !runs_no_proc_macro(&arguments(&["--crate-type=lib", &format!("-L{search}")])),
+            "{search}"
+        );
+    }
     // A linked output can read files through its link arguments.
     for kind in [
         "bin",

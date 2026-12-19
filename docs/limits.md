@@ -41,7 +41,9 @@ without starting the script.
 
 The package's own Rust compilations are keyed on the same declarations, because
 a proc macro can read a declared file without recording it in dep-info. A
-library compilation that takes no `--extern` can run no proc macro, so its key
+library compilation that takes no `--extern` and no `-L` path rustc loads
+crates from (only `dependency`, `native` and `framework` paths) can run no proc
+macro, so its key
 keeps the declared environment values but leaves the declared files' contents
 to rustc's dep-info. A file that only steers reruns, such as the
 `.git/logs/HEAD` a version script watches, then no longer keeps two clones of
