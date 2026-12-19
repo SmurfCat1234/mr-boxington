@@ -1434,6 +1434,12 @@ fn build_action(
 /// dep-info, so the declarations must be hashed before any compilation lookup.
 /// Read Cargo's recorded stdout, even when execution caching is disabled or
 /// Cargo ran the build script outside mbx.
+///
+/// A compilation that can run no proc macro has no reason to read a
+/// repository's git metadata, so for it the contents of watched paths inside
+/// a `.git` directory add nothing but the checkout's own history (a
+/// `.git/logs/HEAD` differs in every clone); see
+/// [`CompilationInputs::for_package`].
 pub(crate) struct CompilationInputs {
     pub(crate) input: mbx_cache_rustc::ActionInput,
     /// Cargo's own `OUT_DIR`. The shim later points the process variable at a
@@ -1444,12 +1450,28 @@ pub(crate) struct CompilationInputs {
     mappings: Vec<PathMapping>,
     implicit_package: bool,
     compiler_directories: Vec<PathBuf>,
+    /// Whether the contents of watched git metadata enter the key: false when
+    /// the compilation can run no proc macro.
+    watched_contents: bool,
 }
 
 impl CompilationInputs {
     /// Read only this package's declarations, ignoring an inherited OUT_DIR
     /// when a nested Cargo invocation compiles a package without a build script.
-    pub(crate) fn for_package(out_dir: &Path, manifest_dir: &Path) -> Result<Option<Self>> {
+    ///
+    /// `proc_macros_possible` is false when the compilation can run no proc
+    /// macro (see `session::runs_no_proc_macro`). Then the contents of watched
+    /// paths inside a `.git` directory stay out of the key; their declared
+    /// paths stay in (see [`is_git_metadata`]). Only a proc macro would read git metadata: rustc reads
+    /// it only by an `include_*!` (which dep-info keys) or an assembler
+    /// directive, and nothing embeds a reflog that way. Other watched paths,
+    /// which an assembler `.incbin` or an unread module candidate can depend
+    /// on, stay keyed by contents, as do the declared variables.
+    pub(crate) fn for_package(
+        out_dir: &Path,
+        manifest_dir: &Path,
+        proc_macros_possible: bool,
+    ) -> Result<Option<Self>> {
         // Nested Cargo commands can inherit their caller's OUT_DIR. Cargo
         // replaces it for a package with a build script, but leaves it alone
         // for packages without one; those must not read the caller's inputs.
@@ -1465,23 +1487,40 @@ impl CompilationInputs {
             Some(_) => bail!("unsupported Cargo build-script declaration"),
         };
         if has_script {
-            Self::read(out_dir, manifest_dir).map(Some)
+            Self::read_with(
+                out_dir,
+                manifest_dir,
+                session::file_digest_cache(),
+                proc_macros_possible,
+            )
+            .map(Some)
         } else {
             Ok(None)
         }
     }
 
     /// Capture Cargo's declarations using the session's shared content ledger.
+    #[cfg(test)]
     pub(crate) fn read(out_dir: &Path, manifest_dir: &Path) -> Result<Self> {
         Self::read_with_cache(out_dir, manifest_dir, session::file_digest_cache())
     }
 
     /// Capture a compilation key with an explicit ledger, including all file
     /// contents, directory membership, symlink targets, and declared variables.
+    #[cfg(test)]
     fn read_with_cache(
         out_dir: &Path,
         manifest_dir: &Path,
         digests: &dyn FileDigestCache,
+    ) -> Result<Self> {
+        Self::read_with(out_dir, manifest_dir, digests, true)
+    }
+
+    fn read_with(
+        out_dir: &Path,
+        manifest_dir: &Path,
+        digests: &dyn FileDigestCache,
+        watched_contents: bool,
     ) -> Result<Self> {
         let unit = out_dir
             .parent()
@@ -1516,6 +1555,7 @@ impl CompilationInputs {
             .flatten()
             .map(std::fs::canonicalize)
             .collect::<std::io::Result<_>>()?,
+            watched_contents,
         };
         (inputs.input.digest, inputs.implicit_package) = inputs.digest(digests)?;
         Ok(inputs)
@@ -1542,6 +1582,8 @@ impl CompilationInputs {
         };
         let mut inputs = BTreeMap::new();
         let mut environment = BTreeMap::new();
+        // Watched git metadata whose contents stay out of the key.
+        let mut git_metadata = BTreeSet::new();
         for line in stdout.lines() {
             let Some(directive) = line
                 .strip_prefix("cargo::")
@@ -1554,6 +1596,10 @@ impl CompilationInputs {
                 // is no finite compilation key that preserves that contract.
                 if path.is_empty() {
                     bail!("build script declares an always-changing input");
+                }
+                if !self.watched_contents && is_git_metadata(&self.manifest_dir.join(path)) {
+                    git_metadata.insert(normalize_environment_value(path, &self.mappings));
+                    continue;
                 }
                 let tree = InputTree::read(
                     &self.manifest_dir.join(path),
@@ -1589,7 +1635,8 @@ impl CompilationInputs {
                 environment.insert(name, value);
             }
         }
-        let implicit_package = inputs.is_empty() && environment.is_empty();
+        let implicit_package =
+            inputs.is_empty() && environment.is_empty() && git_metadata.is_empty();
         if implicit_package {
             inputs.insert(
                 "${build_script_manifest_dir}".into(),
@@ -1617,10 +1664,13 @@ impl CompilationInputs {
             .into_iter()
             .map(|(path, tree)| Ok((path, tree.state(&mut |path| Ok(files[path].clone()))?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok((
-            CacheDigest::blake3(&canonical_json(&(inputs, environment))?),
-            implicit_package,
-        ))
+        // Keys without skipped git metadata stay as earlier versions wrote them.
+        let digest = if git_metadata.is_empty() {
+            CacheDigest::blake3(&canonical_json(&(inputs, environment))?)
+        } else {
+            CacheDigest::blake3(&canonical_json(&(inputs, environment, git_metadata))?)
+        };
+        Ok((digest, implicit_package))
     }
 
     /// Check the current bytes independently of any cached discovery digests.
@@ -3286,7 +3336,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                CompilationInputs::for_package(&out_dir, package.path())
+                CompilationInputs::for_package(&out_dir, package.path(), true)
                     .unwrap()
                     .is_none()
             );
@@ -3296,7 +3346,77 @@ mod tests {
             "[package]\nname = \"fixture\"\nbuild = \"builder/main.rs\"\n",
         )
         .unwrap();
-        assert!(CompilationInputs::for_package(&out_dir, package.path()).is_err());
+        assert!(CompilationInputs::for_package(&out_dir, package.path(), true).is_err());
+    }
+
+    #[test]
+    fn without_proc_macros_the_watched_contents_stay_out_of_the_key() {
+        // Two clones of one commit: the reflog a version script watches holds
+        // each clone's own checkout time.
+        let checkout = |reflog: &str, stdout: &str| {
+            let package = tempfile::tempdir().unwrap();
+            std::fs::write(
+                package.path().join("Cargo.toml"),
+                "[package]\nname = \"v\"\n",
+            )
+            .unwrap();
+            std::fs::write(package.path().join("build.rs"), "fn main() {}\n").unwrap();
+            std::fs::create_dir_all(package.path().join(".git/logs")).unwrap();
+            std::fs::write(package.path().join(".git/logs/HEAD"), reflog).unwrap();
+            let out_dir = package.path().join("target/debug/build/v-1/out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::write(out_dir.parent().unwrap().join("output"), stdout).unwrap();
+            (package, out_dir)
+        };
+        let watch = "cargo:rerun-if-changed=.git/logs/HEAD\ncargo:rustc-env=V=1\n";
+        let digest = |(package, out_dir): &(tempfile::TempDir, PathBuf), proc_macros: bool| {
+            CompilationInputs::for_package(out_dir, package.path(), proc_macros)
+                .unwrap()
+                .unwrap()
+                .input
+                .digest
+        };
+        let a = checkout("0 1 clone 1797604964\n", watch);
+        let b = checkout("0 1 clone 1797604978\n", watch);
+        assert_eq!(digest(&a, false), digest(&b, false));
+        assert_ne!(digest(&a, true), digest(&b, true));
+        // A declared variable still counts.
+        let env = checkout(
+            "0 1 clone 1797604964\n",
+            &format!("{watch}cargo:rerun-if-env-changed=MBX_TEST_UNSET_SMALL5\n"),
+        );
+        assert_ne!(digest(&a, false), digest(&env, false));
+        // Verification reads the same way: a reflog written during the
+        // compilation changes nothing rustc read.
+        let inputs = CompilationInputs::for_package(&a.1, a.0.path(), false)
+            .unwrap()
+            .unwrap();
+        std::fs::write(a.0.path().join(".git/logs/HEAD"), "0 1 commit 1797609999\n").unwrap();
+        inputs.verify().unwrap();
+        // An always-changing declaration still has no finite key.
+        let always = checkout("", "cargo:rerun-if-changed=\n");
+        assert!(CompilationInputs::for_package(&always.1, always.0.path(), false).is_err());
+        // A watched file outside git metadata stays keyed by contents: an
+        // assembler `.incbin` can read it without dep-info recording it.
+        let asset = |contents: &str| {
+            let checkout = checkout(
+                "0 1 clone 1797604964\n",
+                "cargo:rerun-if-changed=asset.bin\n",
+            );
+            std::fs::write(checkout.0.path().join("asset.bin"), contents).unwrap();
+            checkout
+        };
+        assert_ne!(digest(&asset("one"), false), digest(&asset("two"), false));
+        // A script that declares nothing still keys its package tree.
+        let implicit = |source: &str| {
+            let checkout = checkout("0 1 clone 1797604964\n", "");
+            std::fs::write(checkout.0.path().join("build.rs"), source).unwrap();
+            checkout
+        };
+        assert_ne!(
+            digest(&implicit("fn main() {}\n"), false),
+            digest(&implicit("fn main() { }\n"), false)
+        );
     }
 
     #[test]

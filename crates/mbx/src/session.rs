@@ -2760,6 +2760,52 @@ pub(crate) fn is_cargo_build_script(crate_name: &str) -> bool {
         && std::env::var_os("CARGO_BIN_NAME").is_none()
 }
 
+/// Whether a compilation can run no proc macro: it takes no `--extern` at
+/// all and builds only a library (`lib` or `rlib`), so it links nothing.
+/// Any extern counts, since an ordinary rlib can re-export a proc macro. So
+/// does a `-L` search path that rustc may load crates from (kind `all` or
+/// `crate`, as a build script's plain `rustc-link-search` gives), where an
+/// `extern crate` item can find one without `--extern`. Such a compilation
+/// reads only the files rustc records in dep-info.
+pub(crate) fn runs_no_proc_macro(arguments: &[OsString]) -> bool {
+    let mut types = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(argument) = argument.to_str() else {
+            continue;
+        };
+        if argument == "--extern" || argument.starts_with("--extern=") {
+            return false;
+        }
+        let search = if argument == "-L" {
+            // A non-UTF-8 path is a plain `-L`, which searches for crates.
+            Some(
+                arguments
+                    .next()
+                    .map_or("", |value| value.to_str().unwrap_or("")),
+            )
+        } else {
+            argument.strip_prefix("-L")
+        };
+        if let Some(search) = search {
+            let kind = search.split_once('=').map(|(kind, _)| kind);
+            if !matches!(kind, Some("dependency" | "native" | "framework")) {
+                return false;
+            }
+            continue;
+        }
+        let value = if argument == "--crate-type" {
+            arguments.next().and_then(|value| value.to_str())
+        } else {
+            argument.strip_prefix("--crate-type=")
+        };
+        if let Some(value) = value {
+            types.extend(value.split(','));
+        }
+    }
+    !types.is_empty() && types.iter().all(|kind| matches!(*kind, "lib" | "rlib"))
+}
+
 /// Whether every `--crate-type` rustc was given is `bin`, as Cargo gives a
 /// build script. A library can share a build script's crate name, but never
 /// its crate type.
