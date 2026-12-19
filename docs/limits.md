@@ -394,9 +394,9 @@ seeding copies a build script's finished run into another checkout only when
 that checkout's setting, and any `ZERO_AR_DATE` in its environment or in
 Cargo's `[env]` table (from configuration files or `--config`), would have
 produced the same dates, and a run recorded as rewritten is copied only if its
-archives still carry those dates. A run that does not rewrite, in an `OUT_DIR`
-that may still hold archives an earlier run rewrote, is neither recorded nor
-published. Elsewhere it tries `ar` and `ranlib` on
+archives still carry those dates. A run that does not rewrite, after one that
+did, while an archive in `OUT_DIR` still carries the rewritten date, is neither
+recorded as untouched nor published. Elsewhere it tries `ar` and `ranlib` on
 `PATH`, falling back independently to `llvm-ar` and `llvm-ranlib` when the
 corresponding unprefixed command is missing. A command that runs but fails is
 reported rather than replaced by a fallback. This probes the host tools, not

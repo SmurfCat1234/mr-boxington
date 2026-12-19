@@ -538,7 +538,9 @@ fn cargo_with_settings_bypass_log_and_roots(
             seed_target_view(
                 config,
                 &cargo,
-                &invocation_dir(&working_dir, &expanded),
+                // Read from the expanded arguments, so a `--config` an alias
+                // adds is seen as Cargo will see it.
+                zero_ar_date_set(&invocation_dir(&working_dir, &expanded), &expanded),
                 &roots.workspace_root,
                 &view,
                 lane,
@@ -1214,7 +1216,7 @@ pub(super) fn place_target_view(
 fn seed_target_view(
     config: &Config,
     cargo: &std::ffi::OsStr,
-    invocation: &Path,
+    zero_ar_date: Option<bool>,
     workspace_root: &Path,
     view: &Path,
     lane: &Path,
@@ -1241,7 +1243,7 @@ fn seed_target_view(
         &donors,
         crate::target_seed::ArchivePolicy {
             mode: crate::ar::ArDeterminism::parse(&config.ar_determinism),
-            zero_ar_date: zero_ar_date_set(invocation, arguments),
+            zero_ar_date,
         },
     );
     // Any checkout's record will do if the same compiler built it, and the one

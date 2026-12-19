@@ -107,6 +107,42 @@ pub(crate) fn member_dates_to_rewrite(
     archive: &mut (impl std::io::Read + std::io::Seek),
     length: u64,
 ) -> std::io::Result<Option<Vec<u64>>> {
+    Ok(member_dates(archive, length)?.map(|members| {
+        members
+            .into_iter()
+            .filter_map(|(offset, rewrite)| rewrite.then_some(offset))
+            .collect()
+    }))
+}
+
+/// Whether some member of an archive of `length` bytes carries the date
+/// [`REPRODUCIBLE_DATE`] that the rewrite writes. Deterministic archivers
+/// write `0` or leave the date blank, so those do not count.
+pub(crate) fn has_reproducible_member_date(
+    archive: &mut (impl std::io::Read + std::io::Seek),
+    length: u64,
+) -> std::io::Result<bool> {
+    use std::io::SeekFrom;
+    let Some(members) = member_dates(archive, length)? else {
+        return Ok(false);
+    };
+    let mut date = [0_u8; REPRODUCIBLE_DATE.len()];
+    for (offset, _) in members {
+        archive.seek(SeekFrom::Start(offset))?;
+        archive.read_exact(&mut date)?;
+        if &date == REPRODUCIBLE_DATE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The offset of each member-header date of an archive of `length` bytes,
+/// and whether the rewrite would change it.
+fn member_dates(
+    archive: &mut (impl std::io::Read + std::io::Seek),
+    length: u64,
+) -> std::io::Result<Option<Vec<(u64, bool)>>> {
     use std::io::SeekFrom;
     const HEADER: u64 = 60;
     let mut magic = [0_u8; ARCHIVE_MAGIC.len()];
@@ -142,8 +178,9 @@ pub(crate) fn member_dates_to_rewrite(
             if date != REPRODUCIBLE_DATE && date.iter().any(|byte| *byte != b' ') {
                 return Ok(None);
             }
-        } else if date[..digits].iter().any(|byte| *byte != b'0') {
-            dates.push(offset + 16);
+            dates.push((offset + 16, false));
+        } else {
+            dates.push((offset + 16, date[..digits].iter().any(|byte| *byte != b'0')));
         }
         let Some(next) = (offset + HEADER)
             .checked_add(size)

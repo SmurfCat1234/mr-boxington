@@ -598,29 +598,33 @@ pub(crate) const ARCHIVES_REWRITTEN: &str = "rewritten";
 pub(crate) const ARCHIVES_UNTOUCHED: &str = "untouched";
 
 /// Clear the record of `OUT_DIR`'s archive dates before the script can
-/// change `OUT_DIR`, and say whether `OUT_DIR` may already hold archives an
+/// change `OUT_DIR`, and say whether `OUT_DIR` still holds archives an
 /// earlier run rewrote while this run will not rewrite them.
 ///
 /// A script can keep an archive from an earlier run. Recorded or published as
 /// this run's own, such an archive would pass rewritten bytes off as the
-/// dates `lib.exe` writes. Only a record of untouched archives rules that
-/// out; with none, any archive that already has reproducible dates may be
-/// one. Archives that change no dates are not looked at at all.
+/// dates `lib.exe` writes. That is only possible when the last run recorded
+/// rewritten archives and one of them still carries the date the rewrite
+/// writes; archives a deterministic archiver dated `0` are not mistaken for
+/// them. The record is then kept, so the next run that does not rewrite
+/// either knows the same, until the script replaces those archives.
 fn start_archive_dates() -> bool {
     let carried = cfg!(windows)
         && !rewrites_archive_dates()
         && archive_dates_stamp()
             .and_then(|stamp| std::fs::read_to_string(stamp).ok())
             .as_deref()
-            != Some(ARCHIVES_UNTOUCHED)
+            == Some(ARCHIVES_REWRITTEN)
         && std::env::var_os("OUT_DIR")
             .is_some_and(|out_dir| may_hold_rewritten_archives(Path::new(&out_dir)));
-    record_archive_dates(None);
+    if !carried {
+        record_archive_dates(None);
+    }
     carried
 }
 
-/// Whether some archive below `out_dir` already has the dates mbx writes, or
-/// `out_dir` exists but cannot be read.
+/// Whether some archive below `out_dir` has a member with the date the
+/// rewrite writes, or `out_dir` exists but cannot be read.
 fn may_hold_rewritten_archives(out_dir: &Path) -> bool {
     if !out_dir.exists() {
         return false;
@@ -632,9 +636,9 @@ fn may_hold_rewritten_archives(out_dir: &Path) -> bool {
         std::fs::File::open(path)
             .and_then(|mut file| {
                 let length = file.metadata()?.len();
-                crate::ar::member_dates_to_rewrite(&mut file, length)
+                crate::ar::has_reproducible_member_date(&mut file, length)
             })
-            .map_or(true, |dates| dates.is_some_and(|dates| dates.is_empty()))
+            .unwrap_or(true)
     })
 }
 
@@ -2931,6 +2935,10 @@ mod tests {
             archive
         };
         std::fs::write(out_dir.join("lib/x.lib"), archive("1797651636")).unwrap();
+        assert!(!may_hold_rewritten_archives(&out_dir));
+        // What deterministic archivers write is not the rewrite's date.
+        std::fs::write(out_dir.join("lib/zero.a"), archive("0")).unwrap();
+        std::fs::write(out_dir.join("lib/blank.a"), archive("")).unwrap();
         assert!(!may_hold_rewritten_archives(&out_dir));
         std::fs::write(out_dir.join("lib/y.lib"), archive("-1")).unwrap();
         assert!(may_hold_rewritten_archives(&out_dir));
