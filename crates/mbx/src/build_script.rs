@@ -53,6 +53,13 @@ struct Invocation<'a> {
 
 #[derive(Debug, Serialize)]
 struct Action<'a> {
+    /// Present when mbx rewrites the dates of the archives the script leaves
+    /// in `OUT_DIR` (Windows, see [`normalize_out_dir_archives`]). The script
+    /// sees the same `ZERO_AR_DATE` either way, so that alone would let a run
+    /// that kept `lib.exe`'s timestamps and one that rewrote them share a
+    /// result. Absent from every other key, which stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_dates: Option<&'static str>,
     /// The `ZERO_AR_DATE` the script will read, so a change of archive policy
     /// is a different entry instead of a stale restore. See [`crate::ar`].
     archive_timestamps: Option<&'a str>,
@@ -502,7 +509,7 @@ fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<(
 /// Pin `mbx` at `destination` by hard link, which Windows does not scan
 /// again, or by a copy when the two are on different volumes.
 #[cfg(mbx_build_script_launcher)]
-fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
@@ -544,11 +551,7 @@ fn apply_ar_determinism(command: &mut Command) {
 /// `cc` build script hands Cargo a new archive digest even when every object
 /// in it was restored, and everything that links it misses.
 fn normalize_out_dir_archives() {
-    if !cfg!(windows) {
-        return;
-    }
-    let inherited = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
-    if !crate::ar::normalizes(ar_mode(), ar_profile().as_deref(), inherited) {
+    if !rewrites_archive_dates() {
         return;
     }
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
@@ -558,18 +561,52 @@ fn normalize_out_dir_archives() {
         return;
     };
     for path in files {
-        let Ok(mut bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        if crate::ar::normalize_member_dates(&mut bytes)
-            && let Err(error) = std::fs::write(&path, &bytes)
-        {
+        if let Err(error) = normalize_archive_dates(&path) {
             session::report_shim_warning(&format!(
                 "archive dates in {} were not normalized: {error}",
                 path.display()
             ));
         }
     }
+}
+
+/// Whether this run rewrites the dates of the archives in `OUT_DIR`.
+fn rewrites_archive_dates() -> bool {
+    cfg!(windows)
+        && crate::ar::normalizes(
+            ar_mode(),
+            ar_profile().as_deref(),
+            std::env::var_os(crate::ar::ZERO_AR_DATE).is_some(),
+        )
+}
+
+/// Rewrite one file's archive member dates, if it is an archive. Only the
+/// signature of any other file is read, and a rewritten archive replaces the
+/// original by rename, so a failed write leaves the script's own output.
+fn normalize_archive_dates(path: &Path) -> std::io::Result<()> {
+    use std::io::Read as _;
+
+    let mut signature = [0_u8; crate::ar::ARCHIVE_MAGIC.len()];
+    let mut file = std::fs::File::open(path)?;
+    if file.read_exact(&mut signature).is_err() || signature != crate::ar::ARCHIVE_MAGIC {
+        return Ok(());
+    }
+    let mut bytes = signature.to_vec();
+    file.read_to_end(&mut bytes)?;
+    drop(file);
+    if !crate::ar::normalize_member_dates(&mut bytes) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("archive has no parent directory"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut temporary, &bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .map(drop)
+        .map_err(|error| error.error)
 }
 
 fn ar_mode() -> ArDeterminism {
@@ -1251,6 +1288,7 @@ fn build_action(
         .unwrap_or_default();
     let archive_timestamps = archive_timestamp_key();
     let bytes = canonical_json(&Action {
+        archive_dates: rewrites_archive_dates().then_some("lib-brepro"),
         archive_timestamps: archive_timestamps.as_deref(),
         binary_action,
         cargo_environment: &cargo_environment,

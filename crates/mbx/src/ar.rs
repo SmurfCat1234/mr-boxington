@@ -68,6 +68,9 @@ impl ArDeterminism {
     }
 }
 
+/// The signature that opens a common-format archive.
+pub(crate) const ARCHIVE_MAGIC: &[u8] = b"!<arch>\n";
+
 /// The date `lib.exe /Brepro` writes in every archive member header.
 const REPRODUCIBLE_DATE: &[u8; 12] = b"-1          ";
 
@@ -78,16 +81,17 @@ const REPRODUCIBLE_DATE: &[u8; 12] = b"-1          ";
 /// environment variable that would stop it. The `cc` crate passes it no
 /// `/Brepro`, and passing one through `ARFLAGS` makes `cc` hand it absolute
 /// member names instead, which is worse. A date of `0` is already
-/// deterministic and is left alone. Anything that does not parse as an archive
-/// leaves the bytes untouched.
+/// deterministic and is left alone, and so is a blank one, which GNU `ar`
+/// writes on its `//` name table. Anything that does not parse as an archive,
+/// including one whose last member runs past the end, leaves the bytes
+/// untouched.
 pub(crate) fn normalize_member_dates(bytes: &mut [u8]) -> bool {
-    const MAGIC: &[u8] = b"!<arch>\n";
     const HEADER: usize = 60;
-    if !bytes.starts_with(MAGIC) {
+    if !bytes.starts_with(ARCHIVE_MAGIC) {
         return false;
     }
     let mut dates = Vec::new();
-    let mut offset = MAGIC.len();
+    let mut offset = ARCHIVE_MAGIC.len();
     while offset < bytes.len() {
         let Some(header) = bytes.get(offset..offset + HEADER) else {
             return false;
@@ -104,13 +108,16 @@ pub(crate) fn normalize_member_dates(bytes: &mut [u8]) -> bool {
         let date = &header[16..28];
         let digits = date.iter().take_while(|byte| byte.is_ascii_digit()).count();
         if digits == 0 || date[digits..].iter().any(|byte| *byte != b' ') {
-            if date != REPRODUCIBLE_DATE {
+            if date != REPRODUCIBLE_DATE && date.iter().any(|byte| *byte != b' ') {
                 return false;
             }
         } else if date[..digits].iter().any(|byte| *byte != b'0') {
             dates.push(offset + 16);
         }
-        let Some(next) = (offset + HEADER).checked_add(size) else {
+        let Some(next) = (offset + HEADER)
+            .checked_add(size)
+            .filter(|next| *next <= bytes.len())
+        else {
             return false;
         };
         offset = next + next % 2;
@@ -316,6 +323,47 @@ mod tests {
         // Already reproducible: nothing to do, and the bytes are kept.
         assert!(!normalize_member_dates(&mut archive));
         assert_eq!(archive, expected);
+    }
+
+    #[test]
+    fn a_blank_dated_name_table_does_not_stop_the_rewrite() {
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "//", "", "", "", "", 4
+            )
+            .into_bytes(),
+        );
+        archive.extend(b"a.o/");
+        archive.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "/0", "1797651636", "0", "0", "644", 2
+            )
+            .into_bytes(),
+        );
+        archive.extend(b"ok");
+        let mut expected = archive.clone();
+        let stamped = 8 + 60 + 4 + 16;
+        expected[stamped..stamped + 12].copy_from_slice(REPRODUCIBLE_DATE);
+        assert!(normalize_member_dates(&mut archive));
+        assert_eq!(archive, expected);
+    }
+
+    #[test]
+    fn a_member_that_runs_past_the_end_leaves_the_archive_alone() {
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "a.o/", "1797651636", "0", "0", "644", 4
+            )
+            .into_bytes(),
+        );
+        let before = archive.clone();
+        assert!(!normalize_member_dates(&mut archive));
+        assert_eq!(archive, before);
     }
 
     #[test]
