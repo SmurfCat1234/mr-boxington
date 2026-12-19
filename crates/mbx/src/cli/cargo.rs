@@ -1775,79 +1775,91 @@ pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -
 /// configuration names, under a `+toolchain` argument when there is one. Only
 /// Windows looks for a compiler by its host, so elsewhere the configuration is
 /// not read for it.
+/// A configuration mbx cannot resolve marks the choice undetermined, so no
+/// other compiler's host stands in for it.
 fn selected_rustc(arguments: &[String], rustc: Option<&Path>) -> crate::session::SelectedRustc {
-    let rustc = rustc.map(Path::to_path_buf).or_else(|| {
-        if !cfg!(windows) || std::env::var_os("RUSTC").is_some() {
-            return None;
-        }
-        configured_rustc(&std::env::current_dir().ok()?, arguments, &BTreeMap::new())
-    });
-    crate::session::SelectedRustc {
-        rustc,
+    let mut selected = crate::session::SelectedRustc {
+        rustc: rustc.map(Path::to_path_buf),
         toolchain: mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
             .find(|argument| argument.starts_with('+'))
             .cloned(),
+        undetermined: false,
+    };
+    if selected.rustc.is_none() && cfg!(windows) && std::env::var_os("RUSTC").is_none() {
+        let configured = std::env::current_dir()
+            .map_err(|_| UnknownRustc)
+            .and_then(|cwd| configured_rustc(&cwd, arguments, &BTreeMap::new()));
+        match configured {
+            Ok(rustc) => selected.rustc = rustc,
+            Err(UnknownRustc) => selected.undetermined = true,
+        }
     }
+    selected
 }
+
+/// Cargo's configuration may name a compiler that [`configured_rustc`] cannot
+/// work out.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UnknownRustc;
 
 /// The compiler Cargo's `build.rustc` names, by Cargo's precedence: the last
 /// `--config` value that sets it, then `CARGO_BUILD_RUSTC`, then configuration
-/// files. `None` when nothing names one, or when a `--config` file could set
-/// it: such a file resolves its paths and includes by rules not modeled here,
-/// and the caller then asks the compiler Cargo would otherwise run.
+/// files. `None` when nothing names one. [`UnknownRustc`] when a `--config`
+/// file could set it, since such a file resolves its paths and includes by
+/// rules not modeled here, or when the configuration cannot be read.
 pub(super) fn configured_rustc(
     working_dir: &Path,
     arguments: &[String],
     environment: &BTreeMap<String, String>,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, UnknownRustc> {
     let cwd = invocation_dir(working_dir, arguments);
     let mut from_cli = None;
     let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
         let value = match argument.strip_prefix("--config=") {
             Some(value) => value,
-            None if argument == "--config" => remaining.next()?,
+            None if argument == "--config" => remaining.next().ok_or(UnknownRustc)?,
             None => continue,
         };
         if !value.contains('=') {
             let table = std::fs::read_to_string(cwd.join(value))
                 .ok()
-                .and_then(|text| text.parse::<toml::Table>().ok())?;
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .ok_or(UnknownRustc)?;
             let names_rustc = table
                 .get("build")
                 .and_then(toml::Value::as_table)
                 .is_some_and(|build| build.contains_key("rustc"));
             if names_rustc || table.contains_key("include") {
-                return None;
+                return Err(UnknownRustc);
             }
             continue;
         }
         let rustc = value
             .parse::<toml::Table>()
-            .ok()?
+            .map_err(|_| UnknownRustc)?
             .get("build")
             .and_then(toml::Value::as_table)
             .and_then(|build| build.get("rustc"))
             .map(|rustc| rustc.as_str().map(PathBuf::from));
         if let Some(rustc) = rustc {
-            from_cli = Some(rustc?);
+            from_cli = Some(rustc.ok_or(UnknownRustc)?);
         }
     }
     if let Some(rustc) = from_cli {
         // Cargo reads a path in a command-line value from where it runs; a bare
         // name is looked up on PATH.
         let has_separator = rustc.components().count() > 1;
-        return Some(if has_separator {
+        return Ok(Some(if has_separator {
             cwd.join(rustc)
         } else {
             rustc
-        });
+        }));
     }
     super::launch::load_invocation_config(working_dir, arguments, environment)
-        .ok()?
-        .build
-        .rustc
+        .map(|config| config.build.rustc)
+        .map_err(|_| UnknownRustc)
 }
 
 /// Recognize rustup's toolchain layout without guessing what a Cargo wrapper

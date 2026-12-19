@@ -3048,11 +3048,36 @@ fn only_the_selected_compilers_host_is_asked() {
     let missing = SelectedRustc {
         rustc: Some(PathBuf::from("mbx-no-such-rustc").join("rustc")),
         toolchain: None,
+        undetermined: false,
     };
     assert!(shims::find_msvc_compiler(&missing).is_none());
     let unknown_toolchain = SelectedRustc {
         rustc: None,
         toolchain: Some("+mbx-no-such-toolchain".into()),
+        undetermined: false,
     };
     assert!(shims::find_msvc_compiler(&unknown_toolchain).is_none());
+    // Not even the default compiler stands in for one mbx cannot resolve.
+    let undetermined = SelectedRustc {
+        undetermined: true,
+        ..SelectedRustc::default()
+    };
+    assert!(shims::find_msvc_compiler(&undetermined).is_none());
+}
+
+#[test]
+fn only_an_include_without_a_toolsets_headers_gets_the_found_directories() {
+    let path = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+    let join = |directories: &[PathBuf]| std::env::join_paths(directories).unwrap();
+    let project = path(&["work", "project", "include"]);
+    let toolset = path(&["VS", "VC", "Tools", "MSVC", "14.44", "include"]);
+    let sdk = path(&["Windows Kits", "10", "Include", "10.0.26100.0", "ucrt"]);
+    assert!(!shims::lists_msvc_headers(&join(std::slice::from_ref(
+        &project
+    ))));
+    assert!(shims::lists_msvc_headers(&join(&[
+        project.clone(),
+        toolset
+    ])));
+    assert!(shims::lists_msvc_headers(&join(&[project, sdk])));
 }

@@ -168,13 +168,18 @@ static SHIM_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Only an MSVC host is given a `cl.exe` found outside `PATH`, so the session
 /// asks this compiler for its host rather than whichever `rustc` is the
 /// default: `cargo +stable-x86_64-pc-windows-gnu` on a machine whose default is
-/// MSVC must not get it. The default value asks the default `rustc`.
+/// MSVC must not get it. The default value asks the default `rustc`. Only the
+/// Windows search reads it; other hosts never look for `cl.exe`.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct SelectedRustc {
     /// A compiler resolved to a path, which wins.
     pub(crate) rustc: Option<PathBuf>,
     /// A rustup `+toolchain` argument, for when no path was resolved.
     pub(crate) toolchain: Option<String>,
+    /// Cargo's configuration names a compiler mbx could not resolve, so no
+    /// host can be trusted and no `cl.exe` is looked for.
+    pub(crate) undetermined: bool,
 }
 
 /// Encode only the resolved retention input the compiler shim needs. The
@@ -1931,11 +1936,12 @@ fn found_compiler() -> Option<shims::FoundCompiler> {
 /// build tool and the launchers it starts would all run `cl.exe` without
 /// them. Without mbx, cmake-rs passes the `cc` crate's directories for a
 /// compiler it found to both its configure and its build, so give CMake the
-/// same. A run that already has an `INCLUDE` was given its compiler's
-/// directories by whoever started it, such as cmake-rs for a cross target,
-/// and is left alone.
+/// same. A run whose `INCLUDE` already lists a toolset's or a Windows SDK's
+/// headers was given its compiler's directories by whoever started it, such
+/// as cmake-rs for a cross target, and is left alone; one that lists only
+/// the build's own headers still needs these in front.
 pub(super) fn found_compiler_environment_for_cmake() -> Vec<(String, OsString)> {
-    if std::env::var_os("INCLUDE").is_some_and(|value| !value.is_empty()) {
+    if std::env::var_os("INCLUDE").is_some_and(|value| shims::lists_msvc_headers(&value)) {
         return Vec::new();
     }
     found_compiler()

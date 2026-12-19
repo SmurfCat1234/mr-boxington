@@ -87,6 +87,22 @@ impl FoundCompiler {
     }
 }
 
+/// Whether an `INCLUDE` value already lists headers under a Visual Studio
+/// `VC` directory or under `Windows Kits`: whoever set it gave the compiler a
+/// toolset's directories, which must not be put behind the host's.
+pub(crate) fn lists_msvc_headers(include: &OsStr) -> bool {
+    std::env::split_paths(include).any(|directory| {
+        directory.ancestors().any(|ancestor| {
+            ancestor
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("VC") || name.eq_ignore_ascii_case("Windows Kits")
+                })
+        })
+    })
+}
+
 /// The roots a developer prompt names for a toolset found at `compiler` with
 /// these `INCLUDE` directories.
 ///
@@ -136,6 +152,9 @@ pub(super) fn msvc_host_arch(host: &str) -> Option<&str> {
 /// `PATH`: from the newest Visual Studio installation that has one.
 #[cfg(windows)]
 pub(super) fn find_msvc_compiler(selected: &SelectedRustc) -> Option<FoundCompiler> {
+    if selected.undetermined {
+        return None;
+    }
     /// The environment, minus the variables whose directories are asked for:
     /// the lookup appends their current value, which the shim reads itself
     /// when it runs.

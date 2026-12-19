@@ -652,6 +652,7 @@ pub(crate) fn host_target(cargo_arguments: &[String]) -> Option<String> {
 }
 
 /// The host of the compiler a build selected, as [`rustc_command_for`] runs it.
+#[cfg(windows)]
 pub(crate) fn selected_host_target(
     rustc: Option<&Path>,
     toolchain: Option<&str>,

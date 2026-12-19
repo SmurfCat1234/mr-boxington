@@ -1314,7 +1314,10 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
             .collect::<Vec<_>>()
     };
     let none = std::collections::BTreeMap::new();
-    assert_eq!(configured_rustc(root, &arguments(&["build"]), &none), None);
+    assert_eq!(
+        configured_rustc(root, &arguments(&["build"]), &none),
+        Ok(None)
+    );
 
     // A bare name stays a name; a path is read from where Cargo runs.
     assert_eq!(
@@ -1323,7 +1326,7 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
             &arguments(&["--config", "build.rustc='gnu-rustc'", "build"]),
             &none
         ),
-        Some(PathBuf::from("gnu-rustc"))
+        Ok(Some(PathBuf::from("gnu-rustc")))
     );
     std::fs::create_dir_all(root.join("project")).unwrap();
     assert_eq!(
@@ -1332,7 +1335,7 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
             &arguments(&["-C", "project", "--config=build.rustc='bin/rustc'", "build"]),
             &none
         ),
-        Some(root.join("project").join("bin/rustc"))
+        Ok(Some(root.join("project").join("bin/rustc")))
     );
     // The last value wins, and other keys do not count.
     assert_eq!(
@@ -1349,7 +1352,7 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
             ]),
             &none
         ),
-        Some(PathBuf::from("second"))
+        Ok(Some(PathBuf::from("second")))
     );
 
     // CARGO_BUILD_RUSTC wins over a configuration file, a `--config` over both.
@@ -1361,13 +1364,13 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
     .unwrap();
     assert_eq!(
         configured_rustc(root, &arguments(&["build"]), &none),
-        Some(PathBuf::from("from-file"))
+        Ok(Some(PathBuf::from("from-file")))
     );
     let environment =
         std::collections::BTreeMap::from([("CARGO_BUILD_RUSTC".to_owned(), "from-env".to_owned())]);
     assert_eq!(
         configured_rustc(root, &arguments(&["build"]), &environment),
-        Some(PathBuf::from("from-env"))
+        Ok(Some(PathBuf::from("from-env")))
     );
     assert_eq!(
         configured_rustc(
@@ -1375,10 +1378,11 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
             &arguments(&["--config", "build.rustc='from-cli'", "build"]),
             &environment
         ),
-        Some(PathBuf::from("from-cli"))
+        Ok(Some(PathBuf::from("from-cli")))
     );
 
-    // A file named by `--config` that could set it leaves the choice unknown.
+    // A file named by `--config` that could set it leaves the choice unknown,
+    // as does one that cannot be read.
     std::fs::write(root.join("compiler.toml"), "[build]\nrustc = \"rustc\"\n").unwrap();
     assert_eq!(
         configured_rustc(
@@ -1386,12 +1390,16 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
             &arguments(&["--config=compiler.toml", "build"]),
             &none
         ),
-        None
+        Err(UnknownRustc)
+    );
+    assert_eq!(
+        configured_rustc(root, &arguments(&["--config=missing.toml", "build"]), &none),
+        Err(UnknownRustc)
     );
     std::fs::write(root.join("jobs.toml"), "[build]\njobs = 2\n").unwrap();
     assert_eq!(
         configured_rustc(root, &arguments(&["--config=jobs.toml", "build"]), &none),
-        Some(PathBuf::from("from-file"))
+        Ok(Some(PathBuf::from("from-file")))
     );
 }
 
