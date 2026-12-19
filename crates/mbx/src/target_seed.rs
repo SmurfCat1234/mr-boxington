@@ -439,20 +439,23 @@ fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
 /// archives no longer bear the record out.
 ///
 /// A record can outlive its run: a later run may not have gone through mbx,
-/// or may not have been able to clear it. Such a run leaves the archives
-/// `lib.exe` wrote, so a record of rewritten dates is checked against the
-/// archives themselves, whatever their modification times say. A record of
-/// untouched dates needs no check: any later run leaves them untouched too,
-/// unless it went through mbx, which records its own result.
+/// or mbx may not have been able to clear or replace it. So either record is
+/// checked against the archives themselves, whatever their modification
+/// times say: rewritten means every archive has the dates the rewrite
+/// writes, untouched means none carries the date only the rewrite (or
+/// `lib /Brepro`) writes.
 #[cfg(windows)]
 fn recorded_archive_dates(unit: &Path) -> Option<bool> {
     let recorded =
         std::fs::read_to_string(unit.join(crate::build_script::ARCHIVE_DATES_STAMP)).ok()?;
+    let out = unit.join("out");
     match recorded.as_str() {
         crate::build_script::ARCHIVES_REWRITTEN => {
-            archives_have_reproducible_dates(&unit.join("out")).then_some(true)
+            archives_have_reproducible_dates(&out).then_some(true)
         }
-        crate::build_script::ARCHIVES_UNTOUCHED => Some(false),
+        crate::build_script::ARCHIVES_UNTOUCHED => {
+            (!crate::build_script::may_hold_rewritten_archives(&out)).then_some(false)
+        }
         _ => None,
     }
 }

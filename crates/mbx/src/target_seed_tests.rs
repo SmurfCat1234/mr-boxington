@@ -1546,6 +1546,9 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
         // Rewritten once, then run again outside mbx, which put back the
         // dates `lib.exe` writes and kept the record and the old times.
         ("5555555555555555", Some(ARCHIVES_REWRITTEN), "1797651636"),
+        // Recorded untouched, then rewritten by a run that could not
+        // replace the record.
+        ("6666666666666666", Some(ARCHIVES_UNTOUCHED), "-1"),
     ] {
         let run = unit(&profile, "serde", hash);
         std::fs::create_dir_all(run.join("run")).unwrap();
@@ -1589,7 +1592,13 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
             policy,
         );
         let build = to.path().join("debug/build/serde");
-        for hash in [rewritten, untouched, "4444444444444444", "5555555555555555"] {
+        for hash in [
+            rewritten,
+            untouched,
+            "4444444444444444",
+            "5555555555555555",
+            "6666666666666666",
+        ] {
             assert_eq!(
                 build.join(hash).is_dir(),
                 copied.contains(&hash),

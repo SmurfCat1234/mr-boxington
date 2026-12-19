@@ -182,13 +182,16 @@ fn member_dates(
         } else {
             dates.push((offset + 16, date[..digits].iter().any(|byte| *byte != b'0')));
         }
+        // A member ends on an even offset; a file cut off before that
+        // padding byte is not an archive to rewrite.
         let Some(next) = (offset + HEADER)
             .checked_add(size)
+            .map(|end| end + end % 2)
             .filter(|next| *next <= length)
         else {
             return Ok(None);
         };
-        offset = next + next % 2;
+        offset = next;
     }
     Ok(Some(dates))
 }
@@ -450,6 +453,29 @@ mod tests {
         assert_eq!(truncated, before);
         let mut object = b"\x64\x86 not an archive".to_vec();
         assert!(!normalize_member_dates(&mut object));
+    }
+
+    /// A member of odd size is followed by a padding byte. A file that ends
+    /// without it is cut short, and is left as it is; with it, it is an
+    /// archive like any other.
+    #[test]
+    fn a_member_missing_its_padding_byte_is_not_rewritten() {
+        let mut cut = b"!<arch>\n".to_vec();
+        cut.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "a.o/", "1797651636", "0", "0", "644", 1
+            )
+            .into_bytes(),
+        );
+        cut.push(b'x');
+        assert_eq!(cut.len(), 69);
+        let before = cut.clone();
+        assert!(!normalize_member_dates(&mut cut));
+        assert_eq!(cut, before);
+        let mut padded = before;
+        padded.push(b'\n');
+        assert!(normalize_member_dates(&mut padded));
     }
 
     #[test]

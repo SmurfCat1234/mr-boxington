@@ -625,7 +625,7 @@ fn start_archive_dates() -> bool {
 
 /// Whether some archive below `out_dir` has a member with the date the
 /// rewrite writes, or `out_dir` exists but cannot be read.
-fn may_hold_rewritten_archives(out_dir: &Path) -> bool {
+pub(crate) fn may_hold_rewritten_archives(out_dir: &Path) -> bool {
     if !out_dir.exists() {
         return false;
     }
