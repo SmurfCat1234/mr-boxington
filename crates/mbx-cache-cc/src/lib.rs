@@ -2655,20 +2655,25 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Conservative parser for the command lines emitted by the `cc` crate for
-/// Microsoft's compiler. It intentionally admits only flags whose effects are
-/// either present in argv or covered by dependency discovery.
 /// Refuse a macro definition whose value expands a timestamp macro, such as
 /// `-DBUILT=__TIME__`. Input files are scanned for these tokens, and a
-/// definition on the command line reaches the compiler just the same.
+/// definition on the command line reaches the compiler just the same. A
+/// definition that pastes tokens (`##`, or its digraph `%:%:`) can assemble
+/// one from pieces, so it is refused as well.
 fn reject_timestamp_definition(argument: &str) -> Result<(), CcBypassReason> {
-    const TIMESTAMP_MACROS: [&str; 3] = ["__DATE__", "__TIME__", "__TIMESTAMP__"];
-    if TIMESTAMP_MACROS.iter().any(|name| argument.contains(name)) {
+    const TIMESTAMP_TOKENS: [&str; 5] = ["__DATE__", "__TIME__", "__TIMESTAMP__", "##", "%:%:"];
+    if TIMESTAMP_TOKENS
+        .iter()
+        .any(|token| argument.contains(token))
+    {
         return Err(CcBypassReason::EmbeddedTimestampMacro(argument.into()));
     }
     Ok(())
 }
 
+/// Conservative parser for the command lines emitted by the `cc` crate for
+/// Microsoft's compiler. It intentionally admits only flags whose effects are
+/// either present in argv or covered by dependency discovery.
 struct MsvcParser<'a> {
     arguments: &'a [OsString],
     index: usize,

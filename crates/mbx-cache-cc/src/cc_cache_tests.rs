@@ -2689,7 +2689,9 @@ fn include_next_in_a_system_header_does_not_keep_the_order() {
 /// build, like a header that does, in either spelling of either driver.
 #[test]
 fn timestamp_macro_definitions_bypass() {
-    let cases: [(&[&str], bool); 6] = [
+    let cases: [(&[&str], bool); 8] = [
+        (&["-DBUILT=__TI##ME__", "-c", "a.c", "-o", "a.o"], false),
+        (&["/DBUILT=__TI%:%:ME__", "/Foa.obj", "/c", "a.c"], true),
         (&["-DBUILT=__TIME__", "-c", "a.c", "-o", "a.o"], false),
         (&["-D", "BUILT=__DATE__", "-c", "a.c", "-o", "a.o"], false),
         (&["/DBUILT=__TIMESTAMP__", "/Foa.obj", "/c", "a.c"], true),
