@@ -2,7 +2,7 @@
 use super::SHIM_STAGING_NONCE;
 use super::{
     FOUND_COMPILER_ENV, PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM,
-    RUSTDOC_SHIM_STEM, is_same_binary, legacy_cc_shim_name,
+    RUSTDOC_SHIM_STEM, SelectedRustc, is_same_binary, legacy_cc_shim_name,
 };
 use eyre::{Context, Result};
 use log::debug;
@@ -65,9 +65,15 @@ impl FoundCompiler {
     ) -> Vec<(String, OsString)> {
         let prepended = self.prepend.iter().filter_map(|(name, directories)| {
             let existing = current(name).filter(|value| !value.is_empty());
+            // Once each: a compiler run from inside a run that already has
+            // them, such as CMake's, must not list them twice.
             let existing = existing
                 .as_deref()
-                .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
+                .map(|value| {
+                    std::env::split_paths(value)
+                        .filter(|directory| !directories.contains(directory))
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
             let joined = std::env::join_paths(directories.iter().cloned().chain(existing));
             joined.ok().map(|value| (name.clone(), value))
@@ -129,7 +135,7 @@ pub(super) fn msvc_host_arch(host: &str) -> Option<&str> {
 /// Find `cl.exe` for the host the way the `cc` crate does when it is not on
 /// `PATH`: from the newest Visual Studio installation that has one.
 #[cfg(windows)]
-pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
+pub(super) fn find_msvc_compiler(selected: &SelectedRustc) -> Option<FoundCompiler> {
     /// The environment, minus the variables whose directories are asked for:
     /// the lookup appends their current value, which the shim reads itself
     /// when it runs.
@@ -142,7 +148,10 @@ pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
             std::env::var_os(name).map(find_msvc_tools::Env::Owned)
         }
     }
-    let host = crate::managed_linker::host_target(&[])?;
+    let host = crate::managed_linker::selected_host_target(
+        selected.rustc.as_deref(),
+        selected.toolchain.as_deref(),
+    )?;
     let arch = msvc_host_arch(&host)?;
     let tool = find_msvc_tools::find_tool_with_env(arch, "cl.exe", &WithoutSearchPaths)?;
     let prepend: BTreeMap<String, Vec<PathBuf>> = tool
@@ -170,7 +179,7 @@ pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
+pub(super) fn find_msvc_compiler(_: &SelectedRustc) -> Option<FoundCompiler> {
     None
 }
 
@@ -495,7 +504,10 @@ pub(super) fn native_shim_target() -> Result<PathBuf> {
 /// Resolution happens here rather than in the shim so the whole build agrees on
 /// one compiler, and so a machine with no C compiler simply gets no shims
 /// instead of a build script that fails differently than it would have.
-pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> {
+pub(super) fn install_cc_shims(
+    native: &NativeShims,
+    selected_rustc: &SelectedRustc,
+) -> Result<Option<CcShims>> {
     if !cfg!(any(unix, windows)) {
         return Ok(None);
     }
@@ -521,7 +533,7 @@ pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> 
     // it uncached.
     let mut found = None;
     if cfg!(windows) && real_cc.is_none() && real_cxx.is_none() {
-        found = find_msvc_compiler();
+        found = find_msvc_compiler(selected_rustc);
         if let Some(found) = &found {
             debug!(
                 "cl.exe is not on PATH; using {} from Visual Studio",

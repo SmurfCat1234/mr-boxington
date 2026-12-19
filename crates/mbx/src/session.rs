@@ -163,6 +163,20 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(unix)]
 static SHIM_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// The Rust compiler a build selected, when the caller knows it.
+///
+/// Only an MSVC host is given a `cl.exe` found outside `PATH`, so the session
+/// asks this compiler for its host rather than whichever `rustc` is the
+/// default: `cargo +stable-x86_64-pc-windows-gnu` on a machine whose default is
+/// MSVC must not get it. The default value asks the default `rustc`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SelectedRustc {
+    /// A compiler resolved to a path, which wins.
+    pub(crate) rustc: Option<PathBuf>,
+    /// A rustup `+toolchain` argument, for when no path was resolved.
+    pub(crate) toolchain: Option<String>,
+}
+
 /// Encode only the resolved retention input the compiler shim needs. The
 /// share form is resolved against the disk being checked, so it cannot be
 /// turned into one byte value while the Cargo session is starting.
@@ -367,6 +381,7 @@ impl CacheSession {
             None,
             events_max_size,
             SweepTriggers::default(),
+            &SelectedRustc::default(),
         )
         .await
     }
@@ -378,7 +393,15 @@ impl CacheSession {
         events_max_size: Option<u64>,
         sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, sweep_triggers).await
+        Self::start_with_jobs(
+            session_dir,
+            config,
+            None,
+            events_max_size,
+            sweep_triggers,
+            &SelectedRustc::default(),
+        )
+        .await
     }
 
     /// Start a session whose Cargo jobserver limits compiler concurrency.
@@ -391,6 +414,7 @@ impl CacheSession {
         cargo_jobs: Option<u64>,
         events_max_size: Option<u64>,
         sweep_triggers: SweepTriggers,
+        selected_rustc: &SelectedRustc,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
         let (shim, rustdoc_shim) = (session_shims.rustc, session_shims.rustdoc);
@@ -401,7 +425,7 @@ impl CacheSession {
             // session so that path remains executable on the next mbx run,
             // and private to this binary so another installation sharing the
             // shim directory cannot repoint or strand them.
-            install_cc_shims(&session_shims.native)?
+            install_cc_shims(&session_shims.native, selected_rustc)?
         } else {
             None
         };
@@ -1880,10 +1904,7 @@ fn clang_cl_arguments(arguments: Vec<OsString>) -> Vec<OsString> {
 /// compiler they were found with: a pin or a build's own choice is left to the
 /// environment it came with.
 fn apply_found_compiler_environment(compiler: &OsStr) {
-    let Some(found) = std::env::var(FOUND_COMPILER_ENV)
-        .ok()
-        .and_then(|encoded| serde_json::from_str::<shims::FoundCompiler>(&encoded).ok())
-    else {
+    let Some(found) = found_compiler() else {
         return;
     };
     if found.compiler.as_os_str() != compiler {
@@ -1894,6 +1915,32 @@ fn apply_found_compiler_environment(compiler: &OsStr) {
         // reading or writing the environment.
         unsafe { std::env::set_var(name, value) };
     }
+}
+
+/// The compiler this session found outside `PATH`, if it found one.
+fn found_compiler() -> Option<shims::FoundCompiler> {
+    std::env::var(FOUND_COMPILER_ENV)
+        .ok()
+        .and_then(|encoded| serde_json::from_str(&encoded).ok())
+}
+
+/// What a CMake run needs when the session found MSVC outside `PATH`.
+///
+/// The CMake shim hands CMake the real `cl.exe` in place of the compiler shim,
+/// so the shim never runs to apply these, and CMake's configure checks, the
+/// build tool and the launchers it starts would all run `cl.exe` without
+/// them. Without mbx, cmake-rs passes the `cc` crate's directories for a
+/// compiler it found to both its configure and its build, so give CMake the
+/// same. A run that already has an `INCLUDE` was given its compiler's
+/// directories by whoever started it, such as cmake-rs for a cross target,
+/// and is left alone.
+pub(super) fn found_compiler_environment_for_cmake() -> Vec<(String, OsString)> {
+    if std::env::var_os("INCLUDE").is_some_and(|value| !value.is_empty()) {
+        return Vec::new();
+    }
+    found_compiler()
+        .map(|found| found.values(|name| std::env::var_os(name)))
+        .unwrap_or_default()
 }
 
 /// Drop mbx's shim directories from the `PATH` the real compiler inherits.

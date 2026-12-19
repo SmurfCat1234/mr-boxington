@@ -606,6 +606,13 @@ fn cargo_with_settings_bypass_log_and_roots(
             cargo_jobs,
             settings.events_max_size,
             settings.retention.sweep_triggers(),
+            &crate::session::SelectedRustc {
+                rustc: rustc.clone(),
+                toolchain: mbx_cache_cargo::cargo_arguments(arguments)
+                    .iter()
+                    .find(|argument| argument.starts_with('+'))
+                    .cloned(),
+            },
         )
             .await
         {

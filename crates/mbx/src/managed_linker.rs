@@ -622,18 +622,40 @@ fn normalize_cargo_target(target: &str, cargo_arguments: &[String]) -> Result<St
 }
 
 fn rustc_command(cargo_arguments: &[String]) -> Command {
-    let mut command = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-    if let Some(toolchain) = cargo_arguments
+    let toolchain = cargo_arguments
         .first()
-        .filter(|argument| argument.starts_with('+'))
-    {
+        .filter(|argument| argument.starts_with('+'));
+    rustc_command_for(None, toolchain.map(String::as_str))
+}
+
+/// The compiler a build runs: `rustc` when the caller already resolved it,
+/// otherwise `RUSTC` or rustup's `rustc`, under a `+toolchain` when one was
+/// given.
+fn rustc_command_for(rustc: Option<&Path>, toolchain: Option<&str>) -> Command {
+    if let Some(rustc) = rustc {
+        return Command::new(rustc);
+    }
+    let mut command = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    if let Some(toolchain) = toolchain {
         command.arg(toolchain);
     }
     command
 }
 
 pub(crate) fn host_target(cargo_arguments: &[String]) -> Option<String> {
-    let output = rustc_command(cargo_arguments).arg("-vV").output().ok()?;
+    host_target_of(rustc_command(cargo_arguments))
+}
+
+/// The host of the compiler a build selected, as [`rustc_command_for`] runs it.
+pub(crate) fn selected_host_target(
+    rustc: Option<&Path>,
+    toolchain: Option<&str>,
+) -> Option<String> {
+    host_target_of(rustc_command_for(rustc, toolchain))
+}
+
+fn host_target_of(mut rustc: Command) -> Option<String> {
+    let output = rustc.arg("-vV").output().ok()?;
     String::from_utf8(output.stdout)
         .ok()?
         .lines()

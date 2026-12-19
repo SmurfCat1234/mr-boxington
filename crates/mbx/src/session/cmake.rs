@@ -14,8 +14,8 @@ use super::shims::{
     CcShims, NativeShims, is_target_triple, link_path_shim, native_shim_target, resolve_on_path,
 };
 use super::{
-    pin_names_a_compiler, record_cc_bypass, reserve_stderr_for_compiler, run_transparent_cc,
-    session_socket,
+    found_compiler_environment_for_cmake, pin_names_a_compiler, record_cc_bypass,
+    reserve_stderr_for_compiler, run_transparent_cc, session_socket,
 };
 use eyre::Result;
 use mbx_cache_cc::CcLanguage;
@@ -191,6 +191,7 @@ pub fn dispatch() -> Option<ExitCode> {
         .unwrap_or_else(|| "cmake".into());
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let mut command = Command::new(program);
+    command.envs(found_compiler_environment_for_cmake());
     if configures(&arguments) {
         let launchers = rewrite_compilers(&mut arguments, &read_map(COMPILERS));
         command.envs(add_launchers(

@@ -2942,7 +2942,9 @@ fn found_compiler_directories_go_in_front_of_existing_ones() {
             ("WindowsSdkDir".to_string(), PathBuf::from("kit")),
         ]),
     };
-    let existing = std::env::join_paths([PathBuf::from("existing")]).unwrap();
+    // A directory the variable already lists is not listed twice, as when a
+    // compiler runs inside a CMake run that was given them.
+    let existing = std::env::join_paths([second.clone(), PathBuf::from("existing")]).unwrap();
     // A root the environment already names is left as it is.
     let values = found.values(|name| match name {
         "INCLUDE" => Some(existing.clone()),
@@ -3012,16 +3014,19 @@ fn only_an_msvc_host_looks_for_visual_studio() {
 #[cfg(windows)]
 #[test]
 fn visual_studio_is_found_where_the_cc_crate_finds_it() {
-    let Some(expected) = find_msvc_tools::find_tool(std::env::consts::ARCH, "cl.exe") else {
+    let Some(host) = crate::managed_linker::host_target(&[]) else {
         return;
     };
-    let found = shims::find_msvc_compiler().expect("the cc crate found cl.exe, so should mbx");
+    let Some(arch) = shims::msvc_host_arch(&host) else {
+        return;
+    };
+    let Some(expected) = find_msvc_tools::find_tool(arch, "cl.exe") else {
+        return;
+    };
+    let found = shims::find_msvc_compiler(&SelectedRustc::default())
+        .expect("the cc crate found cl.exe, so should mbx");
     assert!(found.compiler.is_file());
-    assert_eq!(
-        found.compiler.file_name(),
-        expected.path().file_name(),
-        "the same tool"
-    );
+    assert_eq!(found.compiler, expected.path(), "the same tool");
     for name in ["INCLUDE", "LIB", "PATH"] {
         assert!(
             found.prepend.get(name).is_some_and(|dirs| !dirs.is_empty()),
@@ -3034,4 +3039,20 @@ fn visual_studio_is_found_where_the_cc_crate_finds_it() {
             "{name} is found"
         );
     }
+}
+
+/// The host is the selected compiler's, not the default `rustc`'s: one that
+/// cannot say what it is gets no `cl.exe`, whatever the default would get.
+#[test]
+fn only_the_selected_compilers_host_is_asked() {
+    let missing = SelectedRustc {
+        rustc: Some(PathBuf::from("mbx-no-such-rustc").join("rustc")),
+        toolchain: None,
+    };
+    assert!(shims::find_msvc_compiler(&missing).is_none());
+    let unknown_toolchain = SelectedRustc {
+        rustc: None,
+        toolchain: Some("+mbx-no-such-toolchain".into()),
+    };
+    assert!(shims::find_msvc_compiler(&unknown_toolchain).is_none());
 }
