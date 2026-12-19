@@ -3026,7 +3026,12 @@ fn visual_studio_is_found_where_the_cc_crate_finds_it() {
     let found = shims::find_msvc_compiler(&SelectedRustc::default())
         .expect("the cc crate found cl.exe, so should mbx");
     assert!(found.compiler.is_file());
-    assert_eq!(found.compiler, expected.path(), "the same tool");
+    // Inside a developer prompt the `cc` crate takes `cl.exe` from `PATH`,
+    // which this lookup ignores: mbx looks only when `PATH` has none, so the
+    // two agree only outside one.
+    if std::env::var_os("VCINSTALLDIR").is_none() {
+        assert_eq!(found.compiler, expected.path(), "the same tool");
+    }
     for name in ["INCLUDE", "LIB", "PATH"] {
         assert!(
             found.prepend.get(name).is_some_and(|dirs| !dirs.is_empty()),
