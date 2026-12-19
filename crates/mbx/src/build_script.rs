@@ -691,8 +691,14 @@ fn normalize_archive_dates(path: &Path) -> std::io::Result<()> {
     if dates.is_empty() {
         return Ok(());
     }
-    let parent = path
-        .parent()
+    // Beside `OUT_DIR` rather than in it, so a copy an interrupted run leaves
+    // behind is not published with the script's output.
+    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
+    let parent = out_dir
+        .as_deref()
+        .filter(|out_dir| path.starts_with(out_dir))
+        .and_then(Path::parent)
+        .or_else(|| path.parent())
         .ok_or_else(|| std::io::Error::other("archive has no parent directory"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     file.seek(SeekFrom::Start(0))?;
@@ -2409,7 +2415,7 @@ fn git_found_no_repository(stderr: &[u8]) -> bool {
     })
 }
 
-fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut pending = vec![root.to_path_buf()];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {

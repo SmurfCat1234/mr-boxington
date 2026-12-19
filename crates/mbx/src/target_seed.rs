@@ -385,9 +385,11 @@ fn seed_profile(
             }
             // Cargo takes a copied build-script run as fresh and never runs
             // it again, so its archives must already be the ones this build's
-            // policy makes; otherwise it is left to run here.
+            // policy makes; otherwise it is left to run here. A run that left
+            // no archive is the same under any policy.
             #[cfg(windows)]
             if unit.join("run").is_dir()
+                && holds_archives(&unit.join("out"))
                 && (rewrites.is_none() || recorded_archive_dates(&unit) != rewrites)
             {
                 continue;
@@ -465,32 +467,31 @@ fn recorded_archive_dates(unit: &Path) -> Option<bool> {
 /// cannot be read counts against it.
 #[cfg(windows)]
 fn archives_have_reproducible_dates(directory: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            return false;
-        };
-        let path = entry.path();
-        let reproducible = if file_type.is_dir() {
-            archives_have_reproducible_dates(&path)
-        } else {
-            std::fs::File::open(&path)
+    crate::build_script::walk_files(directory).is_ok_and(|files| {
+        files.iter().all(|path| {
+            std::fs::File::open(path)
                 .and_then(|mut file| {
                     let length = file.metadata()?.len();
                     crate::ar::member_dates_to_rewrite(&mut file, length)
                 })
                 .is_ok_and(|dates| dates.is_none_or(|dates| dates.is_empty()))
-        };
-        if !reproducible {
-            return false;
-        }
-    }
-    true
+        })
+    })
+}
+
+/// Whether anything below `directory` is an archive. Anything that cannot be
+/// read counts as one.
+#[cfg(windows)]
+fn holds_archives(directory: &Path) -> bool {
+    use std::io::Read as _;
+    crate::build_script::walk_files(directory).map_or(true, |files| {
+        files.iter().any(|path| {
+            let mut magic = [0; 8];
+            std::fs::File::open(path)
+                .and_then(|mut file| file.read(&mut magic))
+                .map_or(true, |read| read == magic.len() && &magic == b"!<arch>\n")
+        })
+    })
 }
 
 /// What decides the archive dates of the build scripts a build runs: mbx's

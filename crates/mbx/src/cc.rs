@@ -683,9 +683,9 @@ impl Portable {
             Path::new(value).is_absolute()
                 && std::fs::canonicalize(value).is_ok_and(|path| path == physical_dir)
         });
-        // This working-directory remap is for GCC/Clang debug objects. MSVC
-        // ignores /pathmap without /experimental:deterministic; preserve its
-        // existing compilation mode rather than injecting an ignored map.
+        // This working-directory remap is for GCC/Clang debug objects. cl.exe
+        // records the paths of its sources and objects, which the maps below
+        // cover; its working directory is left unmapped as before.
         let values = working_dir
             .to_str()
             .map(str::to_owned)

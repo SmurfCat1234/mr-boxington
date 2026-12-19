@@ -1559,6 +1559,11 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
         }
     }
     unit(&profile, "serde", "3333333333333333");
+    // A run that left no archive, and no record of their dates.
+    let plain = unit(&profile, "serde", "7777777777777777");
+    std::fs::create_dir_all(plain.join("run")).unwrap();
+    std::fs::create_dir_all(plain.join("out")).unwrap();
+    std::fs::write(plain.join("out/bindings.rs"), b"// generated").unwrap();
 
     let rewritten = "1111111111111111";
     let untouched = "2222222222222222";
@@ -1605,8 +1610,10 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
                 "{policy:?} {hash}"
             );
         }
-        // A unit that is not a build-script run is copied either way.
+        // A unit that is not a build-script run is copied either way, and so
+        // is a run that left no archive.
         assert!(build.join("3333333333333333").is_dir(), "{policy:?}");
+        assert!(build.join("7777777777777777").is_dir(), "{policy:?}");
     }
 }
 

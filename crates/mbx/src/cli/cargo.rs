@@ -539,8 +539,9 @@ fn cargo_with_settings_bypass_log_and_roots(
                 config,
                 &cargo,
                 // Read from the expanded arguments, so a `--config` an alias
-                // adds is seen as Cargo will see it.
-                zero_ar_date_set(&invocation_dir(&working_dir, &expanded), &expanded),
+                // adds is seen as Cargo will see it. Only read when units are
+                // about to be copied, and only where it matters.
+                &|| zero_ar_date_set(&invocation_dir(&working_dir, &expanded), &expanded),
                 &roots.workspace_root,
                 &view,
                 lane,
@@ -1216,7 +1217,7 @@ pub(super) fn place_target_view(
 fn seed_target_view(
     config: &Config,
     cargo: &std::ffi::OsStr,
-    zero_ar_date: Option<bool>,
+    zero_ar_date: &dyn Fn() -> Option<bool>,
     workspace_root: &Path,
     view: &Path,
     lane: &Path,
@@ -1243,7 +1244,8 @@ fn seed_target_view(
         &donors,
         crate::target_seed::ArchivePolicy {
             mode: crate::ar::ArDeterminism::parse(&config.ar_determinism),
-            zero_ar_date,
+            // Archive dates are only rewritten on Windows.
+            zero_ar_date: if cfg!(windows) { zero_ar_date() } else { None },
         },
     );
     // Any checkout's record will do if the same compiler built it, and the one
