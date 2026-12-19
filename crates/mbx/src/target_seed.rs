@@ -393,13 +393,17 @@ fn seed_profile(
 ///
 /// A Windows launcher finds its pinned mbx by identity in a directory above
 /// it, and runs the build script directly when there is none: no cached run,
-/// no archive policy. Unix retargets each launcher as it is copied; here the
-/// donor profile's pinned binaries are linked beside this profile instead.
+/// no archive policy. Each identity the donor pins is pinned here too, with
+/// the running mbx, which any launcher can start: the copied build scripts
+/// then follow the mbx doing this build, not whichever version built the
+/// donor. The donor's own binary is the fallback when the running one cannot
+/// be located.
 #[cfg(mbx_build_script_launcher)]
 fn pin_donor_shims(donor_profile: &Path, profile: &Path) -> std::io::Result<()> {
     use crate::build_script_launcher::SHIMS_DIRECTORY;
 
     let name = format!("mbx{}", std::env::consts::EXE_SUFFIX);
+    let running = std::env::current_exe().ok();
     for pinned in subdirectories(&donor_profile.join(SHIMS_DIRECTORY)) {
         let Some(identity) = pinned.file_name() else {
             continue;
@@ -410,7 +414,7 @@ fn pin_donor_shims(donor_profile: &Path, profile: &Path) -> std::io::Result<()> 
             // rename, so an interrupted copy never leaves a partial binary
             // under the name a launcher runs.
             crate::build_script::install_pinned_binary(
-                &from,
+                running.as_deref().unwrap_or(&from),
                 &profile.join(SHIMS_DIRECTORY).join(identity).join(&name),
             )?;
         }

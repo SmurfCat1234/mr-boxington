@@ -1477,3 +1477,32 @@ fn a_lane_takes_the_compiler_record_of_the_same_lane() {
         "a lane's build should leave the build's own record alone"
     );
 }
+
+/// A seeded Windows profile pins every identity the donor pins, with the
+/// running mbx rather than the donor's copy, so the copied launchers follow
+/// the mbx doing this build. A pin that is already there is kept.
+#[cfg(mbx_build_script_launcher)]
+#[test]
+fn seeding_pins_the_running_mbx_under_each_donor_identity() {
+    use crate::build_script_launcher::SHIMS_DIRECTORY;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let donor = workspace.path().join("donor");
+    let profile = workspace.path().join("profile");
+    let name = format!("mbx{}", std::env::consts::EXE_SUFFIX);
+    for identity in ["old", "kept"] {
+        let pinned = donor.join(SHIMS_DIRECTORY).join(identity);
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::write(pinned.join(&name), b"donor mbx").unwrap();
+    }
+    let kept = profile.join(SHIMS_DIRECTORY).join("kept").join(&name);
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, b"already pinned").unwrap();
+
+    pin_donor_shims(&donor, &profile).unwrap();
+
+    let running = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let pinned = profile.join(SHIMS_DIRECTORY).join("old").join(&name);
+    assert_eq!(std::fs::read(pinned).unwrap(), running);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"already pinned");
+}
