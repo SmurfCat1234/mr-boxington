@@ -122,6 +122,85 @@ fn recursive_manifests_drop_directories_an_ancestor_already_covers() {
     assert_eq!(minimal_manifest_directories(directories), [generated, root]);
 }
 
+/// cl.exe lists the headers it read in lower case while `/I` keeps the
+/// caller's spelling. On Windows both name one directory, so the nested one
+/// is covered either way and publication and replay agree.
+#[cfg(windows)]
+#[test]
+fn manifest_directories_cover_differently_cased_descendants_on_windows() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().join("Include");
+    std::fs::create_dir_all(root.join("Ogg")).expect("nested include directory");
+    let lowered = PathBuf::from(root.join("Ogg").to_str().unwrap().to_lowercase());
+    let directories = BTreeSet::from([root.clone(), lowered]);
+
+    assert_eq!(minimal_manifest_directories(directories), [root]);
+}
+
+/// A differently cased spelling that is a junction to the directory names
+/// it today, but can be pointed elsewhere later; the walk that replays the
+/// manifest does not follow it. Each keeps its own manifest.
+#[cfg(windows)]
+#[test]
+fn a_case_alias_junction_keeps_its_own_manifest() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let enabled = std::process::Command::new("fsutil.exe")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(workspace.path())
+        .arg("enable")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !enabled {
+        eprintln!("skipped: this host cannot make a case-sensitive directory");
+        return;
+    }
+    let upper = workspace.path().join("Include");
+    let lower = workspace.path().join("include");
+    std::fs::create_dir_all(upper.join("ogg")).expect("include directory");
+    let linked = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&lower)
+        .arg(&upper)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !linked {
+        eprintln!("skipped: this host cannot make a junction");
+        return;
+    }
+    let nested = lower.join("ogg");
+
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([upper.clone(), nested.clone()])),
+        [upper, nested]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn case_sensitive_windows_directories_keep_their_own_manifests() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let enabled = std::process::Command::new("fsutil.exe")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(workspace.path())
+        .arg("enable")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !enabled {
+        eprintln!("skipped: this host cannot make a case-sensitive directory");
+        return;
+    }
+    let upper = workspace.path().join("Include");
+    let lower = workspace.path().join("include");
+    std::fs::create_dir(&upper).expect("upper-case include directory");
+    std::fs::create_dir_all(lower.join("ogg")).expect("lower-case include directory");
+    let nested = lower.join("ogg");
+
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([upper.clone(), nested.clone()])),
+        [upper, nested]
+    );
+}
+
 #[test]
 fn a_parent_path_does_not_cover_a_directory_that_escapes_through_dot_dot() {
     let workspace = tempfile::tempdir().expect("tempdir");

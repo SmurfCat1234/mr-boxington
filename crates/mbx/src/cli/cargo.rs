@@ -538,6 +538,10 @@ fn cargo_with_settings_bypass_log_and_roots(
             seed_target_view(
                 config,
                 &cargo,
+                // Read from the expanded arguments, so a `--config` an alias
+                // adds is seen as Cargo will see it. Only read when units are
+                // about to be copied, and only where it matters.
+                &|| zero_ar_date_set(&invocation_dir(&working_dir, &expanded), &expanded),
                 &roots.workspace_root,
                 &view,
                 lane,
@@ -1209,9 +1213,11 @@ pub(super) fn place_target_view(
 /// compiler's probe answers. `lane` is where those profiles sit below the
 /// managed target: nowhere for a build, or the check lane's or the editor's
 /// directory.
+#[allow(clippy::too_many_arguments)]
 fn seed_target_view(
     config: &Config,
     cargo: &std::ffi::OsStr,
+    zero_ar_date: &dyn Fn() -> Option<bool>,
     workspace_root: &Path,
     view: &Path,
     lane: &Path,
@@ -1236,6 +1242,11 @@ fn seed_target_view(
         arguments,
         &profiles,
         &donors,
+        crate::target_seed::ArchivePolicy {
+            mode: crate::ar::ArDeterminism::parse(&config.ar_determinism),
+            // Archive dates are only rewritten on Windows.
+            zero_ar_date: if cfg!(windows) { zero_ar_date() } else { None },
+        },
     );
     // Any checkout's record will do if the same compiler built it, and the one
     // whose units fit this checkout is the likeliest to be that. This comes
@@ -1245,8 +1256,101 @@ fn seed_target_view(
     crate::target_seed::seed_compiler_record(view, lane, &donors);
 }
 
+/// Whether the build scripts Cargo runs from `invocation` will find
+/// `ZERO_AR_DATE` set: in mbx's own environment, which Cargo passes on, or in
+/// Cargo's `[env]` table, from its configuration files or from `--config` in
+/// `arguments`. `None` when any of those cannot be read.
+fn zero_ar_date_set(invocation: &Path, arguments: &[String]) -> Option<bool> {
+    if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
+        return Some(true);
+    }
+    if cli_zero_ar_date(arguments, invocation)? {
+        return Some(true);
+    }
+    configured_zero_ar_date(invocation, None)
+}
+
+/// Whether Cargo's configuration files for `invocation` set `ZERO_AR_DATE`
+/// in its `[env]` table, forced or not: either way the script finds it set.
+/// `cargo_home` overrides where Cargo's home is. `None` when a file cannot
+/// be read, or includes others, which the resolver does not follow.
+pub(super) fn configured_zero_ar_date(
+    invocation: &Path,
+    cargo_home: Option<PathBuf>,
+) -> Option<bool> {
+    let files: Vec<_> = match &cargo_home {
+        Some(home) => {
+            cargo_config2::Walk::with_cargo_home(invocation, Some(home.clone())).collect()
+        }
+        None => cargo_config2::Walk::new(invocation).collect(),
+    };
+    for path in files {
+        let value: toml::Value = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        if value.get("include").is_some() {
+            return None;
+        }
+    }
+    let options = match cargo_home {
+        Some(home) => cargo_config2::ResolveOptions::default().cargo_home(home),
+        None => cargo_config2::ResolveOptions::default(),
+    };
+    let config = cargo_config2::Config::load_with_options(invocation, options).ok()?;
+    Some(config.env.keys().any(|name| names_zero_ar_date(name)))
+}
+
+/// Whether an environment variable `name` is `ZERO_AR_DATE` as a build
+/// script will look it up: without regard to case on Windows, where
+/// environment names are case-insensitive.
+fn names_zero_ar_date(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(crate::ar::ZERO_AR_DATE)
+    } else {
+        name == crate::ar::ZERO_AR_DATE
+    }
+}
+
+/// Whether a `--config` in `arguments`, inline or a file, sets `ZERO_AR_DATE`
+/// in Cargo's `[env]` table. `None` when one cannot be read: a file that is
+/// missing or not TOML, one that includes others, or an inline value naming
+/// it that is not TOML.
+pub(super) fn cli_zero_ar_date(arguments: &[String], cwd: &Path) -> Option<bool> {
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
+    let mut set = false;
+    while let Some(argument) = arguments.next() {
+        let value = if argument == "--config" {
+            arguments.next()?.as_str()
+        } else if let Some(value) = argument.strip_prefix("--config=") {
+            value
+        } else {
+            continue;
+        };
+        let config = if let Some((key, value)) = value.split_once('=') {
+            match toml::from_str::<toml::Value>(&format!("{key} = {value}")) {
+                Ok(config) => config,
+                Err(_) if key.to_ascii_uppercase().contains(crate::ar::ZERO_AR_DATE) => {
+                    return None;
+                }
+                Err(_) => continue,
+            }
+        } else {
+            let config: toml::Value =
+                toml::from_str(&std::fs::read_to_string(cwd.join(value)).ok()?).ok()?;
+            if config.get("include").is_some() {
+                return None;
+            }
+            config
+        };
+        set |= config
+            .get("env")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|env| env.keys().any(|name| names_zero_ar_date(name)));
+    }
+    Some(set)
+}
+
 /// Copy registry build units from the first of `donors` that has them, and
 /// return that checkout.
+#[allow(clippy::too_many_arguments)]
 fn seed_units(
     cargo: &std::ffi::OsStr,
     workspace_root: &Path,
@@ -1255,6 +1359,7 @@ fn seed_units(
     arguments: &[String],
     profiles: &[PathBuf],
     donors: &[crate::target_seed::Donor],
+    archives: crate::target_seed::ArchivePolicy,
 ) -> Option<PathBuf> {
     let lockfile = std::fs::read_to_string(workspace_root.join("Cargo.lock")).ok()?;
     let packages = crate::target_seed::registry_packages(&lockfile);
@@ -1281,7 +1386,7 @@ fn seed_units(
     if !supported {
         return None;
     }
-    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors);
+    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors, archives);
     if let Some(donor) = &outcome.donor {
         crate::session::note(&format!(
             "mbx[target]: copied {} registry build units from {}",

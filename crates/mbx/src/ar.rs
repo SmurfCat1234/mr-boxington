@@ -68,6 +68,134 @@ impl ArDeterminism {
     }
 }
 
+/// The signature that opens a common-format archive.
+pub(crate) const ARCHIVE_MAGIC: &[u8] = b"!<arch>\n";
+
+/// The date `lib.exe /Brepro` writes in every archive member header.
+pub(crate) const REPRODUCIBLE_DATE: &[u8; 12] = b"-1          ";
+
+/// Rewrite the member-header dates of a common-format (`!<arch>`) archive the
+/// way `lib.exe /Brepro` does, returning whether anything changed.
+///
+/// MSVC's `lib.exe` stamps the wall clock into each header and reads no
+/// environment variable that would stop it. The `cc` crate passes it no
+/// `/Brepro`, and passing one through `ARFLAGS` makes `cc` hand it absolute
+/// member names instead, which is worse. A date of `0` is already
+/// deterministic and is left alone, and so is a blank one, which GNU `ar`
+/// writes on its `//` name table. Anything that does not parse as an archive,
+/// including one whose last member runs past the end, leaves the bytes
+/// untouched.
+#[cfg(test)]
+pub(crate) fn normalize_member_dates(bytes: &mut [u8]) -> bool {
+    let length = bytes.len() as u64;
+    let dates = member_dates_to_rewrite(&mut std::io::Cursor::new(&*bytes), length)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    for date in &dates {
+        let date = usize::try_from(*date).expect("offset within the slice");
+        bytes[date..date + 12].copy_from_slice(REPRODUCIBLE_DATE);
+    }
+    !dates.is_empty()
+}
+
+/// The offsets of the member-header dates [`normalize_member_dates`] would
+/// rewrite in an archive of `length` bytes, reading only its headers.
+/// `None` when the bytes do not parse as a common-format archive; an error
+/// only when reading fails.
+pub(crate) fn member_dates_to_rewrite(
+    archive: &mut (impl std::io::Read + std::io::Seek),
+    length: u64,
+) -> std::io::Result<Option<Vec<u64>>> {
+    Ok(member_dates(archive, length)?.map(|members| {
+        members
+            .into_iter()
+            .filter_map(|(offset, rewrite)| rewrite.then_some(offset))
+            .collect()
+    }))
+}
+
+/// Whether some member of an archive of `length` bytes carries the date
+/// [`REPRODUCIBLE_DATE`] that the rewrite writes. Deterministic archivers
+/// write `0` or leave the date blank, so those do not count.
+pub(crate) fn has_reproducible_member_date(
+    archive: &mut (impl std::io::Read + std::io::Seek),
+    length: u64,
+) -> std::io::Result<bool> {
+    use std::io::SeekFrom;
+    let Some(members) = member_dates(archive, length)? else {
+        return Ok(false);
+    };
+    let mut date = [0_u8; REPRODUCIBLE_DATE.len()];
+    for (offset, _) in members {
+        archive.seek(SeekFrom::Start(offset))?;
+        archive.read_exact(&mut date)?;
+        if &date == REPRODUCIBLE_DATE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The offset of each member-header date of an archive of `length` bytes,
+/// and whether the rewrite would change it.
+fn member_dates(
+    archive: &mut (impl std::io::Read + std::io::Seek),
+    length: u64,
+) -> std::io::Result<Option<Vec<(u64, bool)>>> {
+    use std::io::SeekFrom;
+    const HEADER: u64 = 60;
+    let mut magic = [0_u8; ARCHIVE_MAGIC.len()];
+    archive.seek(SeekFrom::Start(0))?;
+    if length < magic.len() as u64 {
+        return Ok(None);
+    }
+    archive.read_exact(&mut magic)?;
+    if magic != ARCHIVE_MAGIC {
+        return Ok(None);
+    }
+    let mut dates = Vec::new();
+    let mut offset = magic.len() as u64;
+    let mut header = [0_u8; HEADER as usize];
+    while offset < length {
+        if length - offset < HEADER {
+            return Ok(None);
+        }
+        archive.seek(SeekFrom::Start(offset))?;
+        archive.read_exact(&mut header)?;
+        if &header[58..60] != b"`\n" {
+            return Ok(None);
+        }
+        let Some(size) = std::str::from_utf8(&header[48..58])
+            .ok()
+            .and_then(|text| text.trim_end().parse::<u64>().ok())
+        else {
+            return Ok(None);
+        };
+        let date = &header[16..28];
+        let digits = date.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 || date[digits..].iter().any(|byte| *byte != b' ') {
+            if date != REPRODUCIBLE_DATE && date.iter().any(|byte| *byte != b' ') {
+                return Ok(None);
+            }
+            dates.push((offset + 16, false));
+        } else {
+            dates.push((offset + 16, date[..digits].iter().any(|byte| *byte != b'0')));
+        }
+        // A member ends on an even offset; a file cut off before that
+        // padding byte is not an archive to rewrite.
+        let Some(next) = (offset + HEADER)
+            .checked_add(size)
+            .map(|end| end + end % 2)
+            .filter(|next| *next <= length)
+        else {
+            return Ok(None);
+        };
+        offset = next;
+    }
+    Ok(Some(dates))
+}
+
 /// Whether mbx should set `ZERO_AR_DATE` for a build script.
 ///
 /// `profile` is Cargo's `PROFILE` for the build script, and `already_set` is
@@ -239,6 +367,116 @@ fn probe_inner() -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_dates_are_rewritten_as_lib_brepro_writes_them() {
+        fn header(name: &str, date: &str, size: usize) -> Vec<u8> {
+            format!(
+                "{name:<16}{date:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+                "", "", "100666"
+            )
+            .into_bytes()
+        }
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(header("/", "1797651636", 4));
+        archive.extend(b"abcd");
+        archive.extend(header("det.o/", "1797651584", 3));
+        archive.extend(b"xyz\n");
+        let mut expected = archive.clone();
+        assert!(normalize_member_dates(&mut archive));
+        for date in [8 + 16, 8 + 60 + 4 + 16] {
+            expected[date..date + 12].copy_from_slice(REPRODUCIBLE_DATE);
+        }
+        assert_eq!(archive, expected);
+        // Already reproducible: nothing to do, and the bytes are kept.
+        assert!(!normalize_member_dates(&mut archive));
+        assert_eq!(archive, expected);
+    }
+
+    #[test]
+    fn a_blank_dated_name_table_does_not_stop_the_rewrite() {
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "//", "", "", "", "", 4
+            )
+            .into_bytes(),
+        );
+        archive.extend(b"a.o/");
+        archive.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "/0", "1797651636", "0", "0", "644", 2
+            )
+            .into_bytes(),
+        );
+        archive.extend(b"ok");
+        let mut expected = archive.clone();
+        let stamped = 8 + 60 + 4 + 16;
+        expected[stamped..stamped + 12].copy_from_slice(REPRODUCIBLE_DATE);
+        assert!(normalize_member_dates(&mut archive));
+        assert_eq!(archive, expected);
+    }
+
+    #[test]
+    fn a_member_that_runs_past_the_end_leaves_the_archive_alone() {
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "a.o/", "1797651636", "0", "0", "644", 4
+            )
+            .into_bytes(),
+        );
+        let before = archive.clone();
+        assert!(!normalize_member_dates(&mut archive));
+        assert_eq!(archive, before);
+    }
+
+    #[test]
+    fn zero_dates_and_non_archives_are_left_alone() {
+        let mut zero = b"!<arch>\n".to_vec();
+        zero.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "a.o/", "0", "0", "0", "644", 0
+            )
+            .into_bytes(),
+        );
+        let before = zero.clone();
+        assert!(!normalize_member_dates(&mut zero));
+        assert_eq!(zero, before);
+        let mut truncated = b"!<arch>\n/               1797651636".to_vec();
+        let before = truncated.clone();
+        assert!(!normalize_member_dates(&mut truncated));
+        assert_eq!(truncated, before);
+        let mut object = b"\x64\x86 not an archive".to_vec();
+        assert!(!normalize_member_dates(&mut object));
+    }
+
+    /// A member of odd size is followed by a padding byte. A file that ends
+    /// without it is cut short, and is left as it is; with it, it is an
+    /// archive like any other.
+    #[test]
+    fn a_member_missing_its_padding_byte_is_not_rewritten() {
+        let mut cut = b"!<arch>\n".to_vec();
+        cut.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "a.o/", "1797651636", "0", "0", "644", 1
+            )
+            .into_bytes(),
+        );
+        cut.push(b'x');
+        assert_eq!(cut.len(), 69);
+        let before = cut.clone();
+        assert!(!normalize_member_dates(&mut cut));
+        assert_eq!(cut, before);
+        let mut padded = before;
+        padded.push(b'\n');
+        assert!(normalize_member_dates(&mut padded));
+    }
 
     #[test]
     fn missing_archive_tool_uses_the_fallback() {

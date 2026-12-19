@@ -386,7 +386,17 @@ native dependencies can still miss downstream of those archives;
 `mbx settings set ar_determinism always` covers it. The `archives` check in
 `mbx doctor` reports whether this host's archive tools stamp a timestamp. MSVC
 hosts archive with `lib.exe`, which `ZERO_AR_DATE` does not affect, so the check
-reports itself as not applicable there. Elsewhere it tries `ar` and `ranlib` on
+reports itself as not applicable there. On Windows, mbx instead rewrites the
+member dates of the archives a build script leaves in `OUT_DIR` once the script
+succeeds, to the `-1` that `lib.exe /Brepro` writes, under the same
+`ar_determinism` setting. Dates that are already `0` are left alone. Target
+seeding copies a build script's finished run into another checkout only when
+that checkout's setting, and any `ZERO_AR_DATE` in its environment or in
+Cargo's `[env]` table (from configuration files or `--config`), would have
+produced the same dates, and a run recorded as rewritten is copied only if its
+archives still carry those dates. A run that does not rewrite, after one that
+did, while an archive in `OUT_DIR` still carries the rewritten date, is neither
+recorded as untouched nor published. Elsewhere it tries `ar` and `ranlib` on
 `PATH`, falling back independently to `llvm-ar` and `llvm-ranlib` when the
 corresponding unprefixed command is missing. A command that runs but fails is
 reported rather than replaced by a fallback. This probes the host tools, not
@@ -410,7 +420,9 @@ A C or C++ object compiled with debug information records the directory the
 compiler ran in. For GCC and Clang, mbx passes `-fdebug-prefix-map` for that
 directory, so the object records a placeholder instead and matches a fresh
 compilation here. An MSVC object keeps the real directory; like any C or C++
-object that still embeds a checkout path, it is reused only at that path.
+object that still embeds a checkout path, it is reused only at that path. A
+build script runs the compiler in the package's own directory, which for a
+registry dependency is under Cargo's home, not the checkout.
 
 A C or C++ object also records the absolute include directories it was given,
 so a `-sys` crate whose build script generates headers into `OUT_DIR` would
@@ -418,7 +430,14 @@ otherwise produce a different object in every target directory. With
 [`OUT_DIR` sharing](/configuration#share-out-dir) on (the default), mbx also
 passes the compiler `-fdebug-prefix-map` for that directory, so the object
 records the same placeholder the key does and two target directories produce
-the same bytes.
+the same bytes. For MSVC the equivalent is `/pathmap`, which `cl.exe` honors
+only together with `/experimental:deterministic`, so mbx passes both. Unlike
+`-fdebug-prefix-map`, `/pathmap` also rewrites `__FILE__` in files under
+`OUT_DIR`. Deterministic mode warns (C5048) about `__DATE__` and `__TIME__`;
+mbx turns that warning off so `/WX` builds still compile, and a compilation
+that uses either macro, in a source file or in a `-D`/`/D` definition, is not
+cached. Neither is one whose definition pastes tokens (`##`), which could
+assemble such a macro.
 
 An object that still embeds a path is stored under a key tied to the roots it
 names. One that names only a path outside the checkout, such as a registry

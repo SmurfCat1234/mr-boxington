@@ -53,6 +53,13 @@ struct Invocation<'a> {
 
 #[derive(Debug, Serialize)]
 struct Action<'a> {
+    /// Present when mbx rewrites the dates of the archives the script leaves
+    /// in `OUT_DIR` (Windows, see [`normalize_out_dir_archives`]). The script
+    /// sees the same `ZERO_AR_DATE` either way, so that alone would let a run
+    /// that kept `lib.exe`'s timestamps and one that rewrote them share a
+    /// result. Absent from every other key, which stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_dates: Option<&'static str>,
     /// The `ZERO_AR_DATE` the script will read, so a change of archive policy
     /// is a different entry instead of a stale restore. See [`crate::ar`].
     archive_timestamps: Option<&'a str>,
@@ -502,7 +509,7 @@ fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<(
 /// Pin `mbx` at `destination` by hard link, which Windows does not scan
 /// again, or by a copy when the two are on different volumes.
 #[cfg(mbx_build_script_launcher)]
-fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
@@ -534,6 +541,183 @@ fn apply_ar_determinism(command: &mut Command) {
     if crate::ar::normalizes(ar_mode(), ar_profile().as_deref(), inherited) {
         command.env(crate::ar::ZERO_AR_DATE, "1");
     }
+}
+
+/// Give the archives a build script left in `OUT_DIR` the dates
+/// `lib.exe /Brepro` would have, under the same policy as `ZERO_AR_DATE`.
+///
+/// Windows only: MSVC's `lib.exe` is the archiver that stamps the clock with
+/// no way to ask it not to from the environment. Without this, every run of a
+/// `cc` build script hands Cargo a new archive digest even when every object
+/// in it was restored, and everything that links it misses.
+///
+/// Returns whether every archive now has the dates the policy promises, so a
+/// run whose rewrite failed is not published under a key that says it did.
+/// `carried` is what [`start_archive_dates`] found: under a policy that does
+/// not rewrite, archives an earlier run rewrote may still be there, and then
+/// nothing is promised.
+fn normalize_out_dir_archives(carried: bool) -> bool {
+    if !rewrites_archive_dates() {
+        if carried {
+            return false;
+        }
+        record_archive_dates(Some(false));
+        return true;
+    }
+    let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
+        return true;
+    };
+    let Ok(files) = walk_files(&out_dir) else {
+        return false;
+    };
+    let mut normalized = true;
+    for path in files {
+        if let Err(error) = normalize_archive_dates(&path) {
+            normalized = false;
+            session::report_shim_warning(&format!(
+                "archive dates in {} were not normalized: {error}",
+                path.display()
+            ));
+        }
+    }
+    if normalized {
+        record_archive_dates(Some(true));
+    }
+    normalized
+}
+
+/// The file beside `OUT_DIR` that says which dates its archives carry:
+/// [`ARCHIVES_REWRITTEN`] or [`ARCHIVES_UNTOUCHED`]. Seeding reads it, so a
+/// unit Cargo will take as fresh is copied only into a build whose policy
+/// would have made the same archives. Without it, nothing is known: the
+/// script failed, its rewrite did, or it never ran through mbx.
+pub(crate) const ARCHIVE_DATES_STAMP: &str = "mbx-archive-dates";
+/// Every archive has the dates `lib.exe /Brepro` writes.
+pub(crate) const ARCHIVES_REWRITTEN: &str = "rewritten";
+/// The archives keep the dates `lib.exe` wrote.
+pub(crate) const ARCHIVES_UNTOUCHED: &str = "untouched";
+
+/// Clear the record of `OUT_DIR`'s archive dates before the script can
+/// change `OUT_DIR`, and say whether `OUT_DIR` still holds archives an
+/// earlier run rewrote while this run will not rewrite them.
+///
+/// A script can keep an archive from an earlier run. Recorded or published as
+/// this run's own, such an archive would pass rewritten bytes off as the
+/// dates `lib.exe` writes. Any archive that still carries the date the
+/// rewrite writes may be one. The archives are asked, not the record: a
+/// record mbx could not clear or replace says nothing reliable, and a
+/// rewrite that failed part way leaves none. Archives a deterministic
+/// archiver dated `0` are not mistaken for them; ones `lib /Brepro` wrote
+/// under a policy that does not rewrite are, and only go unpublished. The
+/// record is then kept, so the next run knows the same, until the script
+/// replaces those archives.
+fn start_archive_dates() -> bool {
+    let carried = cfg!(windows)
+        && !rewrites_archive_dates()
+        && std::env::var_os("OUT_DIR")
+            .is_some_and(|out_dir| may_hold_rewritten_archives(Path::new(&out_dir)));
+    if !carried {
+        record_archive_dates(None);
+    }
+    carried
+}
+
+/// Whether some archive below `out_dir` has a member with the date the
+/// rewrite writes, or `out_dir` exists but cannot be read.
+pub(crate) fn may_hold_rewritten_archives(out_dir: &Path) -> bool {
+    if !out_dir.exists() {
+        return false;
+    }
+    let Ok(files) = walk_files(out_dir) else {
+        return true;
+    };
+    files.iter().any(|path| {
+        std::fs::File::open(path)
+            .and_then(|mut file| {
+                let length = file.metadata()?.len();
+                crate::ar::has_reproducible_member_date(&mut file, length)
+            })
+            .unwrap_or(true)
+    })
+}
+
+/// The file [`ARCHIVE_DATES_STAMP`] names for this run's `OUT_DIR`.
+fn archive_dates_stamp() -> Option<PathBuf> {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR")?);
+    Some(out_dir.parent()?.join(ARCHIVE_DATES_STAMP))
+}
+
+/// Record beside `OUT_DIR` which dates its archives carry, or with `None`
+/// remove the record, as every run does before it can change `OUT_DIR`.
+/// Windows only, where the rewrite happens.
+fn record_archive_dates(rewritten: Option<bool>) {
+    if !cfg!(windows) {
+        return;
+    }
+    let Some(stamp) = archive_dates_stamp() else {
+        return;
+    };
+    match rewritten {
+        Some(true) => drop(std::fs::write(stamp, ARCHIVES_REWRITTEN)),
+        Some(false) => drop(std::fs::write(stamp, ARCHIVES_UNTOUCHED)),
+        None => drop(std::fs::remove_file(stamp)),
+    }
+}
+
+/// Whether this run rewrites the dates of the archives in `OUT_DIR`.
+fn rewrites_archive_dates() -> bool {
+    cfg!(windows)
+        && crate::ar::normalizes(
+            ar_mode(),
+            ar_profile().as_deref(),
+            std::env::var_os(crate::ar::ZERO_AR_DATE).is_some(),
+        )
+}
+
+/// Rewrite one file's archive member dates, if it is an archive. Only the
+/// member headers are read, so memory does not follow the archive's size.
+/// The file may share its bytes with the store, so it is never written in
+/// place: a copy is streamed next to it, its dates are patched there, and
+/// the copy replaces the original by rename, so a failed write leaves the
+/// script's own output.
+fn normalize_archive_dates(path: &Path) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let Some(dates) = crate::ar::member_dates_to_rewrite(&mut file, length)? else {
+        return Ok(());
+    };
+    if dates.is_empty() {
+        return Ok(());
+    }
+    // Beside `OUT_DIR` rather than in it, so a copy an interrupted run leaves
+    // behind is not published with the script's output.
+    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
+    let parent = out_dir
+        .as_deref()
+        .filter(|out_dir| path.starts_with(out_dir))
+        .and_then(Path::parent)
+        .or_else(|| path.parent())
+        .ok_or_else(|| std::io::Error::other("archive has no parent directory"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    file.seek(SeekFrom::Start(0))?;
+    let copied = std::io::copy(&mut file, temporary.as_file_mut())?;
+    drop(file);
+    if copied != length {
+        return Err(std::io::Error::other("archive changed while it was copied"));
+    }
+    for date in dates {
+        temporary.as_file_mut().seek(SeekFrom::Start(date))?;
+        temporary
+            .as_file_mut()
+            .write_all(crate::ar::REPRODUCIBLE_DATE)?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .map(drop)
+        .map_err(|error| error.error)
 }
 
 fn ar_mode() -> ArDeterminism {
@@ -571,6 +755,7 @@ pub(crate) fn start_timing() -> Option<crate::phase_timing::Invocation> {
 
 /// Run the preserved program without consulting the cache.
 pub(crate) fn run_real() -> ExitCode {
+    let carried = start_archive_dates();
     let Some(invoked) = session::build_script_invocation_path() else {
         return ExitCode::FAILURE;
     };
@@ -583,7 +768,14 @@ pub(crate) fn run_real() -> ExitCode {
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
     apply_ar_determinism(&mut command);
     match command.status() {
-        Ok(status) => crate::materialize::exit_code(status),
+        Ok(status) => {
+            if status.success() {
+                // Nothing is published from here, so a failure has only
+                // been reported.
+                let _ = normalize_out_dir_archives(carried);
+            }
+            crate::materialize::exit_code(status)
+        }
         Err(error) => {
             eprintln!("mbx[error]: failed to execute the build script: {error}");
             ExitCode::FAILURE
@@ -592,6 +784,8 @@ pub(crate) fn run_real() -> ExitCode {
 }
 
 pub(crate) fn run() -> Result<ExitCode> {
+    // Whatever the last run recorded no longer holds once this one starts.
+    let carried = start_archive_dates();
     let invoked = session::build_script_invocation_path()
         .ok_or_else(|| eyre::eyre!("build-script shim has no argv0"))?;
     let real = session::find_build_script_real_path(&invoked)
@@ -622,6 +816,8 @@ pub(crate) fn run() -> Result<ExitCode> {
         // script republishes it, where bypassing would leave it broken.
         match restore(&action, &action_bytes, &prediction) {
             Ok(Some(restored)) => {
+                // The result was published under this run's archive policy.
+                record_archive_dates(Some(rewrites_archive_dates()));
                 record_action_hit(&action, restored.stats, &stats_label());
                 replay_bytes(&restored.stdout, &restored.stderr)?;
                 // A grouped export follows this run's receipt rather than the
@@ -669,8 +865,13 @@ pub(crate) fn run() -> Result<ExitCode> {
     if !output.status.success() {
         return Ok(crate::materialize::exit_code(output.status));
     }
+    let archives_normalized = normalize_out_dir_archives(carried);
 
     let caching = (|| -> Result<()> {
+        if !archives_normalized {
+            record_bypass("build-script-archive-dates");
+            return Ok(());
+        }
         let CheckoutHead::Read(commit) = &head else {
             record_bypass("build-script-unreadable-head");
             return Ok(());
@@ -1209,6 +1410,7 @@ fn build_action(
         .unwrap_or_default();
     let archive_timestamps = archive_timestamp_key();
     let bytes = canonical_json(&Action {
+        archive_dates: rewrites_archive_dates().then_some("lib-brepro"),
         archive_timestamps: archive_timestamps.as_deref(),
         binary_action,
         cargo_environment: &cargo_environment,
@@ -2213,7 +2415,7 @@ fn git_found_no_repository(stderr: &[u8]) -> bool {
     })
 }
 
-fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut pending = vec![root.to_path_buf()];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
@@ -2673,6 +2875,89 @@ fn restore_symlink(_: &str, _: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    /// A file that is too short to hold the signature is not an archive, but
+    /// one that cannot be read is an error, so the run is not published under
+    /// a key that says its archives were rewritten.
+    /// The file is rewritten as the in-memory rewrite would, by a copy that
+    /// replaces it: another link to the original keeps the original bytes.
+    #[test]
+    fn an_archive_file_gets_the_dates_lib_brepro_writes_without_touching_its_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut archive = b"!<arch>\n".to_vec();
+        for (name, body) in [("a.o/", &b"abcd"[..]), ("b.o/", &b"xyz"[..])] {
+            archive.extend(
+                format!(
+                    "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    "1797651636",
+                    "0",
+                    "0",
+                    "644",
+                    body.len()
+                )
+                .into_bytes(),
+            );
+            archive.extend(body);
+            if body.len() % 2 == 1 {
+                archive.push(b'\n');
+            }
+        }
+        let path = directory.path().join("libx.lib");
+        let link = directory.path().join("store-copy");
+        std::fs::write(&path, &archive).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        let mut expected = archive.clone();
+        assert!(crate::ar::normalize_member_dates(&mut expected));
+
+        normalize_archive_dates(&path).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert_eq!(std::fs::read(&link).unwrap(), archive);
+        // Already rewritten: nothing left to change.
+        normalize_archive_dates(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    /// Before a run that will not rewrite archive dates, an archive that
+    /// already has them may be one an earlier run rewrote.
+    #[test]
+    fn archives_an_earlier_run_rewrote_are_noticed() {
+        let directory = tempfile::tempdir().unwrap();
+        let out_dir = directory.path().join("out");
+        assert!(!may_hold_rewritten_archives(&out_dir));
+        std::fs::create_dir_all(out_dir.join("lib")).unwrap();
+        std::fs::write(out_dir.join("x.o"), b"object").unwrap();
+        let archive = |date: &str| {
+            let mut archive = b"!<arch>\n".to_vec();
+            archive.extend(
+                format!(
+                    "{:<16}{date:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    "a.obj/", "0", "0", "644", 4
+                )
+                .into_bytes(),
+            );
+            archive.extend(b"abcd");
+            archive
+        };
+        std::fs::write(out_dir.join("lib/x.lib"), archive("1797651636")).unwrap();
+        assert!(!may_hold_rewritten_archives(&out_dir));
+        // What deterministic archivers write is not the rewrite's date.
+        std::fs::write(out_dir.join("lib/zero.a"), archive("0")).unwrap();
+        std::fs::write(out_dir.join("lib/blank.a"), archive("")).unwrap();
+        assert!(!may_hold_rewritten_archives(&out_dir));
+        std::fs::write(out_dir.join("lib/y.lib"), archive("-1")).unwrap();
+        assert!(may_hold_rewritten_archives(&out_dir));
+    }
+
+    #[test]
+    fn archive_dates_tell_a_short_file_from_an_unreadable_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let short = directory.path().join("short.lib");
+        std::fs::write(&short, b"!<ar").unwrap();
+        normalize_archive_dates(&short).unwrap();
+        assert_eq!(std::fs::read(&short).unwrap(), b"!<ar");
+        assert!(normalize_archive_dates(directory.path()).is_err());
+    }
 
     /// The prediction payloads that clients of the current manifest
     /// generation write. Released clients read only the first generation and

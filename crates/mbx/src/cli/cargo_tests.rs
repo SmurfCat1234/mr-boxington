@@ -1465,3 +1465,89 @@ fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
         );
     }
 }
+
+/// A `ZERO_AR_DATE` in Cargo's `[env]` table reaches build scripts just as
+/// one in the environment does, so seeding has to know about it.
+#[test]
+fn zero_ar_date_in_cargo_env_is_seen() {
+    let directory = tempfile::tempdir().unwrap();
+    // A Cargo home of its own, so the developer's configuration stays out.
+    let home = tempfile::tempdir().unwrap();
+    let configured = || configured_zero_ar_date(directory.path(), Some(home.path().to_path_buf()));
+    assert_eq!(configured(), Some(false));
+    std::fs::create_dir(directory.path().join(".cargo")).unwrap();
+    std::fs::write(
+        directory.path().join(".cargo/config.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(configured(), Some(true));
+    std::fs::write(
+        directory.path().join(".cargo/config.toml"),
+        "[env]\nZero_Ar_Date = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(configured(), Some(cfg!(windows)));
+    std::fs::write(directory.path().join(".cargo/config.toml"), "[env\n").unwrap();
+    assert_eq!(configured(), None);
+    // Cargo follows an `include`, which the resolver does not.
+    std::fs::write(
+        directory.path().join(".cargo/config.toml"),
+        "include = [\"more.toml\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join(".cargo/more.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(configured(), None);
+}
+
+/// `--config` sets `[env]` as well, inline or through a file.
+#[test]
+fn zero_ar_date_in_a_config_argument_is_seen() {
+    let directory = tempfile::tempdir().unwrap();
+    let arguments = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let cli = |list: &[&str]| cli_zero_ar_date(&arguments(list), directory.path());
+
+    assert_eq!(cli(&["build"]), Some(false));
+    assert_eq!(cli(&["build", "--config", "build.jobs=2"]), Some(false));
+    assert_eq!(
+        cli(&["build", "--config", "env.ZERO_AR_DATE=\"1\""]),
+        Some(true)
+    );
+    assert_eq!(
+        cli(&[
+            "build",
+            "--config=env.ZERO_AR_DATE={ value = \"1\", force = true }"
+        ]),
+        Some(true)
+    );
+    assert_eq!(cli(&["build", "--config", "env.ZERO_AR_DATE=1 1"]), None);
+    // Windows looks environment names up without regard to case.
+    assert_eq!(
+        cli(&["build", "--config", "env.zero_ar_date=\"1\""]),
+        Some(cfg!(windows))
+    );
+
+    std::fs::write(
+        directory.path().join("extra.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(cli(&["build", "--config", "extra.toml"]), Some(true));
+    std::fs::write(
+        directory.path().join("other.toml"),
+        "[env]\nOTHER = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(cli(&["build", "--config", "other.toml"]), Some(false));
+    std::fs::write(
+        directory.path().join("included.toml"),
+        "include = [\"x.toml\"]\n",
+    )
+    .unwrap();
+    assert_eq!(cli(&["build", "--config", "included.toml"]), None);
+    assert_eq!(cli(&["build", "--config", "missing.toml"]), None);
+}

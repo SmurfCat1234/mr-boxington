@@ -665,6 +665,9 @@ struct Portable {
     values: Vec<String>,
 }
 
+/// What cl.exe needs besides `/pathmap` for the mapping to take effect.
+pub(crate) const MSVC_DETERMINISTIC: [&str; 2] = ["/experimental:deterministic", "/wd5048"];
+
 impl Portable {
     /// Normalize debug paths for the working directory and shared build outputs.
     fn detect(mappings: &[PathMapping], family: CcCompilerFamily, working_dir: &Path) -> Self {
@@ -680,9 +683,9 @@ impl Portable {
             Path::new(value).is_absolute()
                 && std::fs::canonicalize(value).is_ok_and(|path| path == physical_dir)
         });
-        // This working-directory remap is for GCC/Clang debug objects. MSVC
-        // ignores /pathmap without /experimental:deterministic; preserve its
-        // existing compilation mode rather than injecting an ignored map.
+        // This working-directory remap is for GCC/Clang debug objects. cl.exe
+        // records the paths of its sources and objects, which the maps below
+        // cover; its working directory is left unmapped as before.
         let values = working_dir
             .to_str()
             .map(str::to_owned)
@@ -730,11 +733,27 @@ impl Portable {
             } else {
                 "-fdebug-prefix-map="
             });
-            flag.push(&value);
+            if family.is_msvc() {
+                // cl.exe records paths with backslashes, and Cargo's OUT_DIR
+                // can mix in a forward slash, which /pathmap would not match.
+                flag.push(value.replace('/', "\\"));
+            } else {
+                flag.push(&value);
+            }
             flag.push("=");
             flag.push(&placeholder);
             portable.arguments.push(flag);
             portable.values.push(value);
+        }
+        // cl.exe ignores /pathmap (warning D9007) unless deterministic mode is
+        // on, so without this every object still names the build-script output
+        // directory and is cached for one checkout only. Deterministic mode
+        // also warns (C5048) on __DATE__ and __TIME__, which /WX would turn
+        // into a failed build; such a compilation is still never cached.
+        if family.is_msvc() && !portable.arguments.is_empty() {
+            portable
+                .arguments
+                .extend(MSVC_DETERMINISTIC.map(std::ffi::OsString::from));
         }
         portable
     }

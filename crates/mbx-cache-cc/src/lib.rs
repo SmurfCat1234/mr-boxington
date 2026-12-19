@@ -478,8 +478,9 @@ pub enum CcBypassReason {
     /// The shim could not be told which real compiler to run.
     #[error("no real compiler was pinned for the cc shim")]
     RealCompilerUnpinned,
-    /// A read file expands a timestamp macro, so the object is not a function
-    /// of its inputs.
+    /// A read file, or a `-D`/`/D` definition on the command line, expands a
+    /// timestamp macro, so the object is not a function of its inputs. A
+    /// definition is reported by its argument text.
     #[error("input expands a timestamp macro: {0}")]
     EmbeddedTimestampMacro(PathBuf),
     /// Preprocessed assembly names an input that compiler dependency output
@@ -2556,8 +2557,9 @@ impl<'a> Parser<'a> {
         {
             let flag = &value[..2];
             let definition = self.take_value(flag, Some(rest))?;
-            self.parsed
-                .push(Argument::Plain(format!("{flag}{definition}")));
+            let argument = format!("{flag}{definition}");
+            reject_timestamp_definition(&argument)?;
+            self.parsed.push(Argument::Plain(argument));
             return Ok(());
         }
         if let Some(rest) = value.strip_prefix("-x") {
@@ -2651,6 +2653,22 @@ impl<'a> Parser<'a> {
         self.parsed.push(Argument::Plain(value.into()));
         Ok(())
     }
+}
+
+/// Refuse a macro definition whose value expands a timestamp macro, such as
+/// `-DBUILT=__TIME__`. Input files are scanned for these tokens, and a
+/// definition on the command line reaches the compiler just the same. A
+/// definition that pastes tokens (`##`, or its digraph `%:%:`) can assemble
+/// one from pieces, so it is refused as well.
+fn reject_timestamp_definition(argument: &str) -> Result<(), CcBypassReason> {
+    const TIMESTAMP_TOKENS: [&str; 5] = ["__DATE__", "__TIME__", "__TIMESTAMP__", "##", "%:%:"];
+    if TIMESTAMP_TOKENS
+        .iter()
+        .any(|token| argument.contains(token))
+    {
+        return Err(CcBypassReason::EmbeddedTimestampMacro(argument.into()));
+    }
+    Ok(())
 }
 
 /// Conservative parser for the command lines emitted by the `cc` crate for
@@ -2846,13 +2864,17 @@ impl<'a> MsvcParser<'a> {
         }
         if matches!(option, "D" | "U") {
             let definition = self.value(value, "")?;
-            self.parsed
-                .push(Argument::Plain(format!("/{option}{definition}")));
+            let argument = format!("/{option}{definition}");
+            reject_timestamp_definition(&argument)?;
+            self.parsed.push(Argument::Plain(argument));
             return Ok(());
         }
         // Definitions and the ordinary code-generation/diagnostic switches
         // produced by cc-rs are self-contained text and can be keyed verbatim.
         let definition = option.starts_with('D') || option.starts_with('U');
+        if definition {
+            reject_timestamp_definition(value)?;
+        }
         let warning = matches!(lower.as_str(), "wall" | "wx" | "wx-")
             || lower
                 .strip_prefix('w')
@@ -2886,6 +2908,7 @@ impl<'a> MsvcParser<'a> {
                 lower.as_str(),
                 "nologo"
                     | "brepro"
+                    | "experimental:deterministic"
                     | "bigobj"
                     | "utf-8"
                     | "permissive-"

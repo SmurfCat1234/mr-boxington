@@ -156,6 +156,7 @@ pub(crate) fn seed(
     profiles: &[PathBuf],
     packages: &BTreeSet<String>,
     donors: &[Donor],
+    archives: ArchivePolicy,
 ) -> SeedOutcome {
     let mut outcome = SeedOutcome::default();
     let Some(host) = profiles.first() else {
@@ -193,7 +194,7 @@ pub(crate) fn seed(
             if !has_units(&source.join("build")) {
                 continue;
             }
-            match seed_profile(donor, &source, &destination, packages) {
+            match seed_profile(donor, &source, &destination, packages, archives) {
                 Ok(Copied::Units(0) | Copied::Busy) => {}
                 Ok(Copied::Units(units)) => {
                     outcome.units += units;
@@ -326,6 +327,7 @@ fn seed_profile(
     source: &Path,
     destination: &Path,
     packages: &BTreeSet<String>,
+    archives: ArchivePolicy,
 ) -> std::io::Result<Copied> {
     let Some(_source_lock) = try_lock(&source.join(".cargo-lock"))? else {
         return Ok(Copied::Busy);
@@ -356,6 +358,15 @@ fn seed_profile(
     } else {
         None
     };
+    // Pinned before any unit is copied, so a copied launcher finds the mbx it
+    // starts. One that cannot be pinned only makes its launchers run their
+    // build scripts directly.
+    #[cfg(mbx_build_script_launcher)]
+    pin_donor_shims(source, destination);
+    #[cfg(windows)]
+    let rewrites = receiving_archive_dates(archives, destination);
+    #[cfg(not(windows))]
+    let _ = archives;
     let mut units = 0;
     for package in subdirectories(&source.join("build")) {
         let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
@@ -372,6 +383,17 @@ fn seed_profile(
             {
                 continue;
             }
+            // Cargo takes a copied build-script run as fresh and never runs
+            // it again, so its archives must already be the ones this build's
+            // policy makes; otherwise it is left to run here. A run that left
+            // no archive is the same under any policy.
+            #[cfg(windows)]
+            if unit.join("run").is_dir()
+                && holds_archives(&unit.join("out"))
+                && (rewrites.is_none() || recorded_archive_dates(&unit) != rewrites)
+            {
+                continue;
+            }
             let Some(hash) = unit.file_name() else {
                 continue;
             };
@@ -382,6 +404,125 @@ fn seed_profile(
         }
     }
     Ok(Copied::Units(units))
+}
+
+/// Give the copied launchers the mbx they start.
+///
+/// A Windows launcher finds its pinned mbx by identity in a directory above
+/// it, and runs the build script directly when there is none: no cached run,
+/// no archive policy. Each identity the donor pins is pinned here too, with
+/// the donor's own binary, as Unix seeding does for each launcher it copies:
+/// an identity names one binary, so a slot that already exists already holds
+/// it, and a copied launcher runs the mbx it was written by.
+#[cfg(mbx_build_script_launcher)]
+fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
+    use crate::build_script_launcher::SHIMS_DIRECTORY;
+
+    let name = format!("mbx{}", std::env::consts::EXE_SUFFIX);
+    for pinned in subdirectories(&donor_profile.join(SHIMS_DIRECTORY)) {
+        let Some(identity) = pinned.file_name() else {
+            continue;
+        };
+        let from = pinned.join(&name);
+        if from.is_file() {
+            // Hard-linked where it can be, otherwise copied and published by
+            // rename, so an interrupted copy never leaves a partial binary
+            // under the name a launcher runs.
+            let pinned = profile.join(SHIMS_DIRECTORY).join(identity).join(&name);
+            if let Err(error) = crate::build_script::install_pinned_binary(&from, &pinned) {
+                log::debug!("could not pin {}: {error}", pinned.display());
+            }
+        }
+    }
+}
+
+/// Which dates the archives of a build-script run in `unit` carry, as its
+/// latest run recorded them: `None` when nothing was recorded, or when the
+/// archives no longer bear the record out.
+///
+/// A record can outlive its run: a later run may not have gone through mbx,
+/// or mbx may not have been able to clear or replace it. So either record is
+/// checked against the archives themselves, whatever their modification
+/// times say: rewritten means every archive has the dates the rewrite
+/// writes, untouched means none carries the date only the rewrite (or
+/// `lib /Brepro`) writes.
+#[cfg(windows)]
+fn recorded_archive_dates(unit: &Path) -> Option<bool> {
+    let recorded =
+        std::fs::read_to_string(unit.join(crate::build_script::ARCHIVE_DATES_STAMP)).ok()?;
+    let out = unit.join("out");
+    match recorded.as_str() {
+        crate::build_script::ARCHIVES_REWRITTEN => {
+            archives_have_reproducible_dates(&out).then_some(true)
+        }
+        crate::build_script::ARCHIVES_UNTOUCHED => {
+            (!crate::build_script::may_hold_rewritten_archives(&out)).then_some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Whether every archive below `directory` already has the dates
+/// `lib.exe /Brepro` writes. Only member headers are read. Anything that
+/// cannot be read counts against it.
+#[cfg(windows)]
+fn archives_have_reproducible_dates(directory: &Path) -> bool {
+    crate::build_script::walk_files(directory).is_ok_and(|files| {
+        files.iter().all(|path| {
+            std::fs::File::open(path)
+                .and_then(|mut file| {
+                    let length = file.metadata()?.len();
+                    crate::ar::member_dates_to_rewrite(&mut file, length)
+                })
+                .is_ok_and(|dates| dates.is_none_or(|dates| dates.is_empty()))
+        })
+    })
+}
+
+/// Whether anything below `directory` is an archive. Anything that cannot be
+/// read counts as one.
+#[cfg(windows)]
+fn holds_archives(directory: &Path) -> bool {
+    use std::io::Read as _;
+    crate::build_script::walk_files(directory).map_or(true, |files| {
+        files.iter().any(|path| {
+            let mut magic = [0; 8];
+            std::fs::File::open(path)
+                .and_then(|mut file| file.read(&mut magic))
+                .map_or(true, |read| read == magic.len() && &magic == b"!<arch>\n")
+        })
+    })
+}
+
+/// What decides the archive dates of the build scripts a build runs: mbx's
+/// `ar_determinism` setting, and whether the scripts will find `ZERO_AR_DATE`
+/// already set, which leaves their archives as they are. That is set if
+/// mbx's own environment has it or Cargo's `[env]` table does; `None` when
+/// Cargo's configuration could not be read, so it is not known.
+#[derive(Clone, Copy, Debug)]
+// Read only on Windows, where archive dates are rewritten.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct ArchivePolicy {
+    pub(crate) mode: crate::ar::ArDeterminism,
+    pub(crate) zero_ar_date: Option<bool>,
+}
+
+/// Whether build scripts in `profile` will have their archive dates
+/// rewritten, as the shim decides it from Cargo's `PROFILE`. `None` when the
+/// profile's directory does not say which `PROFILE` Cargo passes, or when it
+/// is not known whether the scripts find `ZERO_AR_DATE` set.
+#[cfg(windows)]
+fn receiving_archive_dates(policy: ArchivePolicy, profile: &Path) -> Option<bool> {
+    let already_set = policy.zero_ar_date?;
+    match profile.file_name().and_then(|name| name.to_str()) {
+        Some(name @ ("debug" | "release")) => {
+            Some(crate::ar::normalizes(policy.mode, Some(name), already_set))
+        }
+        _ if already_set || policy.mode != crate::ar::ArDeterminism::Auto => {
+            Some(crate::ar::normalizes(policy.mode, None, already_set))
+        }
+        _ => None,
+    }
 }
 
 fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {

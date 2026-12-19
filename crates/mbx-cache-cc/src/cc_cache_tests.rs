@@ -1474,7 +1474,12 @@ fn parses_a_typical_msvc_cc_crate_invocation() {
 
 #[test]
 fn msvc_processor_and_floating_point_flags_are_admitted() {
-    for flag in ["/favor:AMD64", "/fp:precise", "/fp:fast"] {
+    for flag in [
+        "/favor:AMD64",
+        "/fp:precise",
+        "/fp:fast",
+        "/experimental:deterministic",
+    ] {
         let arguments = argv(&[flag, "/Foout.obj", "/c", "a.c"]);
         CcInvocation::parse_msvc(&arguments)
             .unwrap_or_else(|reason| panic!("{flag} should be admitted: {reason}"));
@@ -2678,4 +2683,36 @@ fn include_next_in_a_system_header_does_not_keep_the_order() {
     }
     let prediction = invocation.prediction(&context, 0).unwrap();
     assert_eq!(prediction.search_order_dependent, Some(false));
+}
+
+/// A definition that expands a timestamp macro changes the object on every
+/// build, like a header that does, in either spelling of either driver.
+#[test]
+fn timestamp_macro_definitions_bypass() {
+    let cases: [(&[&str], bool); 8] = [
+        (&["-DBUILT=__TI##ME__", "-c", "a.c", "-o", "a.o"], false),
+        (&["/DBUILT=__TI%:%:ME__", "/Foa.obj", "/c", "a.c"], true),
+        (&["-DBUILT=__TIME__", "-c", "a.c", "-o", "a.o"], false),
+        (&["-D", "BUILT=__DATE__", "-c", "a.c", "-o", "a.o"], false),
+        (&["/DBUILT=__TIMESTAMP__", "/Foa.obj", "/c", "a.c"], true),
+        (&["/D", "BUILT=__TIME__", "/Foa.obj", "/c", "a.c"], true),
+        (&["-DFEATURE=1", "-c", "a.c", "-o", "a.o"], false),
+        (&["/DFEATURE=1", "/Foa.obj", "/c", "a.c"], true),
+    ];
+    for (arguments, msvc) in cases {
+        let arguments = argv(arguments);
+        let parsed = if msvc {
+            CcInvocation::parse_msvc(&arguments)
+        } else {
+            CcInvocation::parse(&arguments)
+        };
+        let stamped = arguments
+            .iter()
+            .any(|argument| argument.to_str().unwrap().contains("__"));
+        match parsed {
+            Err(reason) if stamped => assert_eq!(reason.kind(), "embedded-timestamp-macro"),
+            Ok(_) if !stamped => {}
+            other => panic!("{arguments:?}: {other:?}"),
+        }
+    }
 }
