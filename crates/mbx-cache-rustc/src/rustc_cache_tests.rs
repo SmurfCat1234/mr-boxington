@@ -3971,6 +3971,191 @@ fn msvc_exports_are_keyed_on_a_native_executable() {
     }
 }
 
+/// A checkout whose build script compiled a Windows resource into its
+/// `OUT_DIR`, as `winresource` and `embed-resource` do.
+fn resource_fixture(contents: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let working_dir = directory.path().join("viewer");
+    let out_dir = directory.path().join("target/debug/build/viewer-abc/out");
+    std::fs::create_dir_all(&working_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(working_dir.join("main.rs"), "fn main() {}\n").unwrap();
+    let resource = out_dir.join("viewer_res.res");
+    std::fs::write(&resource, contents).unwrap();
+    (directory, working_dir, resource)
+}
+
+fn linking_a_resource(crate_type: &str, extra: &[&str], resource: &Path) -> Vec<OsString> {
+    let mut arguments = args(&[
+        "--crate-name=viewer",
+        crate_type,
+        "--emit=dep-info,link",
+        "--out-dir=target/debug/deps",
+        "-Cextra-filename=-abc",
+    ]);
+    arguments.extend(args(extra));
+    arguments.push(format!("-Clink-arg={}", resource.display()).into());
+    arguments.push("main.rs".into());
+    arguments
+}
+
+/// A file a build script hands `link.exe` by absolute path is an input of the
+/// link: it is keyed by content, under the same normalized path in every
+/// checkout, so a second checkout hits and a changed resource misses.
+#[test]
+fn msvc_link_input_files_are_keyed_by_content_across_checkouts() {
+    if !cfg!(target_env = "msvc") {
+        return;
+    }
+    let action_for = |directory: &Path, working_dir: &Path, resource: &Path| {
+        let invocation = RustcInvocation::parse_with(
+            &linking_a_resource("--crate-type=bin", &[], resource),
+            native_links(),
+        )
+        .unwrap();
+        assert!(invocation.links_natively());
+        assert!(
+            invocation
+                .required_inputs_in(working_dir)
+                .contains(&resource.to_path_buf()),
+            "the resource must be a required input"
+        );
+        invocation
+            .action_linked_by(
+                ActionContext {
+                    working_dir: working_dir.to_path_buf(),
+                    path_mappings: vec![
+                        PathMapping::new(directory.join("target"), "target"),
+                        PathMapping::new(working_dir, "workspace"),
+                    ],
+                    inputs: vec![
+                        ActionInput {
+                            path: working_dir.join("main.rs"),
+                            digest: digest("source"),
+                        },
+                        ActionInput {
+                            path: resource.to_path_buf(),
+                            digest: CacheDigest::blake3_file(resource).unwrap(),
+                        },
+                    ],
+                    ..context(&[])
+                },
+                Some(test_linker()),
+            )
+            .unwrap()
+    };
+    let (first, first_workspace, first_resource) = resource_fixture("icon v1");
+    let (second, second_workspace, second_resource) = resource_fixture("icon v1");
+    let expected = action_for(first.path(), &first_workspace, &first_resource);
+    assert!(
+        String::from_utf8(expected.bytes.clone()).unwrap().contains(
+            r#""--codegen=link-arg=${target}/debug/build/viewer-abc/out/viewer_res.res""#
+        ),
+        "the path must be keyed relative to the target directory"
+    );
+    assert_eq!(
+        action_for(second.path(), &second_workspace, &second_resource).digest,
+        expected.digest,
+        "a second checkout must have the same key"
+    );
+    std::fs::write(&second_resource, "icon v2").unwrap();
+    assert_ne!(
+        action_for(second.path(), &second_workspace, &second_resource).digest,
+        expected.digest,
+        "the resource's contents must be in the key"
+    );
+
+    // Every extension `link.exe` reads as an input qualifies, in any case.
+    for name in ["app.lib", "app.OBJ", "app.o", "APP.RES"] {
+        let path = first_resource.with_file_name(name);
+        let invocation = RustcInvocation::parse_with(
+            &linking_a_resource("--crate-type=proc-macro", &[], &path),
+            native_links(),
+        )
+        .unwrap();
+        assert!(
+            invocation
+                .required_inputs_in(&first_workspace)
+                .contains(&path),
+            "{name} must be a required input"
+        );
+    }
+}
+
+/// Only a native link on an MSVC host for an MSVC-style target models the
+/// file; anywhere else the option keeps bypassing, and an output that links
+/// nothing keys it as the text it was written as.
+#[test]
+fn link_input_files_are_modeled_only_on_an_msvc_link() {
+    let (_directory, working_dir, resource) = resource_fixture("icon");
+    let option = format!("link-arg={}", resource.display());
+    let bypass = Err(BypassReason::UnmodeledLinkArgument(option.clone()));
+    let binary = RustcInvocation::parse_with(
+        &linking_a_resource("--crate-type=bin", &[], &resource),
+        native_links(),
+    );
+    if !cfg!(target_env = "msvc") {
+        assert_eq!(binary, bypass, "another host's linker must keep bypassing");
+    }
+    // A GNU target links with another linker; a cross link is refused before
+    // its arguments are looked at, so only the absence of a key matters here.
+    assert!(
+        RustcInvocation::parse_with(
+            &linking_a_resource(
+                "--crate-type=bin",
+                &["--target=x86_64-pc-windows-gnu"],
+                &resource
+            ),
+            native_links(),
+        )
+        .is_err(),
+        "a GNU target links with another linker"
+    );
+    assert_eq!(
+        RustcInvocation::parse_with(
+            &linking_a_resource(
+                "--crate-type=bin",
+                &["--target=wasm32-unknown-unknown"],
+                &resource
+            ),
+            native_links(),
+        ),
+        bypass,
+        "a wasm link is not an MSVC link"
+    );
+
+    // Nothing links, so the option is inert text and the file is not read.
+    let library = RustcInvocation::parse_with(
+        &linking_a_resource("--crate-type=lib", &[], &resource),
+        native_links(),
+    )
+    .unwrap();
+    assert!(!library.required_inputs_in(&working_dir).contains(&resource));
+
+    // Not a file `link.exe` reads by extension, or not one the key can place.
+    for flag in [
+        "-Clink-arg=viewer_res.res".to_owned(),
+        format!("-Clink-arg={}", resource.with_extension("def").display()),
+        format!("-Clink-arg={}", resource.with_extension("").display()),
+        format!(
+            "-Clink-arg=/DEF:{}",
+            resource.with_extension("def").display()
+        ),
+        format!("-Clink-args={}", resource.display()),
+    ] {
+        let mut arguments = linking_a_resource("--crate-type=bin", &[], &resource);
+        let last = arguments.len() - 2;
+        arguments[last] = flag.clone().into();
+        assert!(
+            matches!(
+                RustcInvocation::parse_with(&arguments, native_links()),
+                Err(BypassReason::UnmodeledLinkArgument(_))
+            ),
+            "{flag} should bypass"
+        );
+    }
+}
+
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the
 /// case and the `-` spelling the linker itself accepts.
 #[test]

@@ -442,6 +442,16 @@ enum Argument {
     /// directory as an `LC_RPATH` load command and never searches it while
     /// linking. The text is therefore the whole input and is keyed as written.
     Rpath(String),
+    /// A `-C link-arg` that is the absolute path of a file an MSVC linker
+    /// reads as an input: a compiled resource, an archive, or an object a
+    /// build script left in its `OUT_DIR`. `option` is the codegen option as
+    /// written. On a native MSVC link the file is a required input, hashed by
+    /// content, and its path normalizes like every other path in the key;
+    /// anywhere else the option falls back to the text it was written as.
+    LinkInput {
+        option: String,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1660,6 +1670,7 @@ impl<'a> Parser<'a> {
         let source = self.source.clone().ok_or(BypassReason::MissingInput)?;
         let link_output = self.classify()?;
         self.require_native_libraries(link_output)?;
+        self.require_link_inputs(link_output);
         let crate_name = self.crate_name.clone().map_or_else(
             || {
                 source
@@ -2216,6 +2227,22 @@ impl<'a> Parser<'a> {
             self.parsed.push(Argument::Rpath(directory.to_owned()));
             return Ok(());
         }
+        // A build script that compiles Windows resources (`winresource`,
+        // `embed-resource`) hands the linker the `.res` or `.lib` it wrote
+        // to its `OUT_DIR` by absolute path. The path is parsed rather than
+        // keyed as text, so the file can become an input once the link it
+        // reaches is known.
+        if cfg!(target_env = "msvc")
+            && name == "link-arg"
+            && let Some(path) = value.strip_prefix("link-arg=")
+            && names_msvc_link_input(path)
+        {
+            self.parsed.push(Argument::LinkInput {
+                option: value.to_owned(),
+                path: PathBuf::from(path),
+            });
+            return Ok(());
+        }
         // `-oso_prefix` names a checkout-specific path, so it is parsed
         // rather than keyed as text: the path normalizes like every other
         // path in the key, which is what lets two checkouts passing their own
@@ -2301,6 +2328,41 @@ impl<'a> Parser<'a> {
             self.required_inputs.push(archive);
         }
         Ok(())
+    }
+
+    /// Whether a file named by `-C link-arg` is an input this link's key can
+    /// carry: a native link on an MSVC host for an MSVC-style target, where
+    /// `link.exe` (or `lld-link`) reads a bare file argument as an input and
+    /// nothing else. Elsewhere the same text could be an option of another
+    /// linker's grammar.
+    fn link_inputs_are_modeled(&self, link_output: LinkOutput) -> bool {
+        cfg!(target_env = "msvc")
+            && matches!(
+                link_output,
+                LinkOutput::NativeExecutable
+                    | LinkOutput::NativeProcMacro
+                    | LinkOutput::NativeSharedLibrary
+            )
+            && self.static_library_naming() == Some(StaticLibraryNaming::Msvc)
+    }
+
+    /// Name every file a modeled `-C link-arg` hands the linker as a required
+    /// input, so it is keyed by content like an `--extern` artifact or a
+    /// bundled static library. A link that cannot model them has already
+    /// bypassed; an output that links nothing keeps the options as the text
+    /// they were written as.
+    fn require_link_inputs(&mut self, link_output: LinkOutput) {
+        let modeled = self.link_inputs_are_modeled(link_output);
+        for argument in &mut self.parsed {
+            let Argument::LinkInput { option, path } = argument else {
+                continue;
+            };
+            if modeled {
+                self.required_inputs.push(path.clone());
+            } else {
+                *argument = Argument::Plain(format!("--codegen={option}"));
+            }
+        }
     }
 
     /// Resolve a static library the way rustc does: the first `-L native`
@@ -2591,8 +2653,12 @@ impl Parser<'_> {
     /// rendered as it appears in the action key.
     fn first_link_argument(&self, link_output: LinkOutput) -> Option<&str> {
         self.parsed.iter().find_map(|argument| {
-            let Argument::Plain(value) = argument else {
-                return None;
+            let value = match argument {
+                Argument::Plain(value) => value,
+                Argument::LinkInput { option, .. } => {
+                    return (!self.link_inputs_are_modeled(link_output)).then_some(option.as_str());
+                }
+                _ => return None,
             };
             let option = value.strip_prefix("--codegen=")?;
             let (name, value) = option.split_once('=').unwrap_or((option, ""));
@@ -2993,6 +3059,25 @@ fn msvc_export_reads_no_file(option: &str) -> bool {
     })
 }
 
+/// Whether a `-C link-arg` value is the absolute path of a file `link.exe`
+/// reads as an input by its extension: a compiled resource (`.res`), an
+/// archive or import library (`.lib`), or an object (`.obj`, `.o`). An option
+/// starts with `/` or `-`, which no absolute Windows path does, and a relative
+/// path would resolve against a directory the key does not describe.
+fn names_msvc_link_input(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        && !value.contains('"')
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ["res", "lib", "obj", "o"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+}
+
 /// One MSVC linker option from the closed list in [`msvc_options_are_modeled`].
 /// The linker takes `-` for `/` and ignores the case of option names, and so
 /// does this.
@@ -3243,6 +3328,12 @@ impl<'a> ActionBuilder<'a> {
             Argument::FuseLd(selection) => Ok(format!("--codegen=link-arg=-fuse-ld={selection}")),
             // Keyed as written: the directory is only recorded in the output.
             Argument::Rpath(directory) => Ok(format!("--codegen=link-arg=-Wl,-rpath,{directory}")),
+            // The file is a required input keyed by content; its path
+            // normalizes so another checkout's `OUT_DIR` names the same one.
+            Argument::LinkInput { path, .. } => Ok(format!(
+                "--codegen=link-arg={}",
+                self.normalize_file_path(path)?
+            )),
         }
     }
 
