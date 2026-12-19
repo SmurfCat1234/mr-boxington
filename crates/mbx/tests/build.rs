@@ -11645,3 +11645,100 @@ fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
     }
 }
+
+/// A build script that compiles Windows resources, as `winresource` and
+/// `embed-resource` do, hands `link.exe` the `.res` it wrote to its `OUT_DIR`
+/// by absolute path. The link is keyed by that file's content: a second
+/// checkout is answered from the cache, and a changed resource links again.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn an_msvc_executable_linking_a_build_script_resource_is_keyed_by_its_content() {
+    // Writes a `.res` holding one `RCDATA` resource, the marker in
+    // `resource.txt`, which the linker copies verbatim into the program.
+    const BUILD_SCRIPT: &str = r#"
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=resource.txt");
+    let marker = std::fs::read("resource.txt").unwrap();
+    let mut res = vec![0, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0];
+    res.extend([0; 16]);
+    res.extend((marker.len() as u32).to_le_bytes());
+    res.extend(32u32.to_le_bytes());
+    res.extend([0xFF, 0xFF, 10, 0, 0xFF, 0xFF, 1, 0]);
+    res.extend([0, 0, 0, 0, 0x30, 0, 0x09, 0x04]);
+    res.extend([0; 8]);
+    res.extend(&marker);
+    while res.len() % 4 != 0 {
+        res.push(0);
+    }
+    let output = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("viewer_res.res");
+    std::fs::write(&output, res).unwrap();
+    println!("cargo:rustc-link-arg-bin=viewer={}", output.display());
+}
+"#;
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    for (checkout, marker) in [
+        ("first", "mbx-resource-one"),
+        ("second", "mbx-resource-one"),
+        ("third", "mbx-resource-two"),
+    ] {
+        let project = directory.path().join(checkout);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("build.rs"), BUILD_SCRIPT).unwrap();
+        std::fs::write(project.join("resource.txt"), marker).unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        generate_lockfile(&project);
+        let targets = project.join("target");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the resource link bypassed the cache: {stats}"
+        );
+        match checkout {
+            "second" => assert!(
+                count(&stats, "hits") > 0 && count(&stats, "misses") == 0,
+                "the second checkout was not answered from the cache: {stats}"
+            ),
+            "third" => assert!(
+                count(&stats, "misses") > 0,
+                "a changed resource must link again: {stats}"
+            ),
+            _ => {}
+        }
+        let programs = find_files(&targets, |path| {
+            file_name_is(path, |name| name == "viewer.exe")
+        });
+        assert!(!programs.is_empty(), "{checkout}: no viewer.exe: {stderr}");
+        for program in programs {
+            let bytes = std::fs::read(&program).unwrap();
+            let holds = |marker: &str| {
+                bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker.as_bytes())
+            };
+            assert!(
+                holds(marker),
+                "{checkout}: {} lacks its resource {marker}",
+                program.display()
+            );
+            assert!(
+                marker == "mbx-resource-one" || !holds("mbx-resource-one"),
+                "{checkout}: {} carries the first checkout's resource",
+                program.display()
+            );
+        }
+    }
+}

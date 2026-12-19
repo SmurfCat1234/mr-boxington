@@ -281,6 +281,21 @@ they enter the key as text:
   or `rust-lld`): `lld-link` writes the import library but no export file.
   Any explicit `-C linker-flavor`, including `msvc`, bypasses every native
   link, exports or not.
+- **Windows MSVC, native links:** `-C link-arg=<absolute path>` naming a
+  compiled resource file (`.res`, or `.lib` as `embed-resource` names it,
+  whose content starts like `rc.exe` output). Build scripts that compile
+  Windows resources (an icon and version block), such as `winresource` and
+  `embed-resource`, print
+  `cargo:rustc-link-arg-bin=app=<OUT_DIR>\app_res.res`, and `link.exe` reads
+  that file as an input. mbx hashes the file's content into the key and keys
+  its path like other paths, so a second checkout whose build script wrote the
+  same resource hits, and a changed icon or version links again. The path has
+  to sit under a directory mbx maps, such as the target directory; one
+  elsewhere still bypasses. An object or an archive (`.obj`, a real `.lib`)
+  still bypasses, because its `/DEFAULTLIB:` directives can pull in libraries
+  the key does not see. A relative path, another extension (`.def`), or the
+  plural `-C link-args` still bypass, and so does the same argument on a
+  GNU target or off Windows, where another linker could read it as an option.
 
 macOS needs one adjustment of its own. A debug-info link records absolute
 object paths and their timestamps in the binary's debug map, so mbx passes

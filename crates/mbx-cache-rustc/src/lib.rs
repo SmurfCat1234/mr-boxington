@@ -442,6 +442,15 @@ enum Argument {
     /// directory as an `LC_RPATH` load command and never searches it while
     /// linking. The text is therefore the whole input and is keyed as written.
     Rpath(String),
+    /// A `-C link-arg` that is the absolute path of a compiled Windows
+    /// resource a build script left in its `OUT_DIR`, which an MSVC linker
+    /// reads as an input. `option` is the codegen option as written. On a native MSVC link the file is a required input, hashed by
+    /// content, and its path normalizes like every other path in the key;
+    /// anywhere else the option falls back to the text it was written as.
+    LinkInput {
+        option: String,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1660,6 +1669,7 @@ impl<'a> Parser<'a> {
         let source = self.source.clone().ok_or(BypassReason::MissingInput)?;
         let link_output = self.classify()?;
         self.require_native_libraries(link_output)?;
+        self.require_link_inputs(link_output);
         let crate_name = self.crate_name.clone().map_or_else(
             || {
                 source
@@ -2216,6 +2226,24 @@ impl<'a> Parser<'a> {
             self.parsed.push(Argument::Rpath(directory.to_owned()));
             return Ok(());
         }
+        // A build script that compiles Windows resources (`winresource`,
+        // `embed-resource`) hands the linker the `.res` (or `.lib`) it wrote
+        // to its `OUT_DIR` by absolute path. The path is parsed rather than
+        // keyed as text, so the file can become an input once the link it
+        // reaches is known. Only the name is checked here: the file is not
+        // opened until a link that reads it is known, because an rlib never
+        // reads it at all.
+        if cfg!(target_env = "msvc")
+            && name == "link-arg"
+            && let Some(path) = value.strip_prefix("link-arg=")
+            && names_a_resource_file(path)
+        {
+            self.parsed.push(Argument::LinkInput {
+                option: value.to_owned(),
+                path: PathBuf::from(path),
+            });
+            return Ok(());
+        }
         // `-oso_prefix` names a checkout-specific path, so it is parsed
         // rather than keyed as text: the path normalizes like every other
         // path in the key, which is what lets two checkouts passing their own
@@ -2301,6 +2329,42 @@ impl<'a> Parser<'a> {
             self.required_inputs.push(archive);
         }
         Ok(())
+    }
+
+    /// Whether a file named by `-C link-arg` is an input this link's key can
+    /// carry: a native link on an MSVC host for an MSVC-style target, where
+    /// `link.exe` (or `lld-link`) reads a bare file argument as an input and
+    /// nothing else. Elsewhere the same text could be an option of another
+    /// linker's grammar.
+    fn link_inputs_are_modeled(&self, link_output: LinkOutput) -> bool {
+        cfg!(target_env = "msvc")
+            && matches!(
+                link_output,
+                LinkOutput::NativeExecutable
+                    | LinkOutput::NativeProcMacro
+                    | LinkOutput::NativeSharedLibrary
+            )
+            && self.static_library_naming() == Some(StaticLibraryNaming::Msvc)
+    }
+
+    /// Name every file a modeled `-C link-arg` hands the linker as a required
+    /// input, so it is keyed by content like an `--extern` artifact or a
+    /// bundled static library. A link that cannot model them, or whose file
+    /// is not a compiled resource, has already bypassed in
+    /// [`Self::first_link_argument`]; an output that links nothing keeps the
+    /// options as the text they were written as.
+    fn require_link_inputs(&mut self, link_output: LinkOutput) {
+        let modeled = self.link_inputs_are_modeled(link_output);
+        for argument in &mut self.parsed {
+            let Argument::LinkInput { option, path } = argument else {
+                continue;
+            };
+            if modeled {
+                self.required_inputs.push(path.clone());
+            } else {
+                *argument = Argument::Plain(format!("--codegen={option}"));
+            }
+        }
     }
 
     /// Resolve a static library the way rustc does: the first `-L native`
@@ -2591,8 +2655,16 @@ impl Parser<'_> {
     /// rendered as it appears in the action key.
     fn first_link_argument(&self, link_output: LinkOutput) -> Option<&str> {
         self.parsed.iter().find_map(|argument| {
-            let Argument::Plain(value) = argument else {
-                return None;
+            let value = match argument {
+                Argument::Plain(value) => value,
+                // Read only for a link that models the file, so nothing else
+                // opens it.
+                Argument::LinkInput { option, path } => {
+                    return (!(self.link_inputs_are_modeled(link_output)
+                        && is_compiled_resource(path)))
+                    .then_some(option.as_str());
+                }
+                _ => return None,
             };
             let option = value.strip_prefix("--codegen=")?;
             let (name, value) = option.split_once('=').unwrap_or((option, ""));
@@ -2993,6 +3065,56 @@ fn msvc_export_reads_no_file(option: &str) -> bool {
     })
 }
 
+/// The empty entry every compiled resource file (`rc.exe /fo`) starts with:
+/// a zero data size, a 32-byte header, and numeric type and name 0.
+/// `link.exe` tells a resource from an object or an archive by these bytes,
+/// not by the file's extension.
+const COMPILED_RESOURCE_HEADER: [u8; 32] = [
+    0, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+];
+
+/// Whether a `-C link-arg` value can name a compiled Windows resource: the
+/// absolute path of a `.res` file, or of the `.lib` name `embed-resource`
+/// gives one. Whether it really is one is [`is_compiled_resource`]'s to say.
+///
+/// An option starts with `/` or `-`, which no absolute Windows path does, and
+/// a relative path would resolve against a directory the key does not
+/// describe.
+fn names_a_resource_file(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        && !value.contains('"')
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("res") || extension.eq_ignore_ascii_case("lib")
+            })
+}
+
+/// Whether the file starts with [`COMPILED_RESOURCE_HEADER`].
+///
+/// A resource holds only data the linker copies into `.rsrc`, so its content
+/// is the whole input. An object or an archive is not accepted: either can
+/// carry `/DEFAULTLIB:` directives that pull in libraries the key never sees.
+/// A file that cannot be read is not a resource here, so its option keeps
+/// bypassing.
+fn is_compiled_resource(path: &Path) -> bool {
+    let mut header = [0; COMPILED_RESOURCE_HEADER.len()];
+    // The key is checked again against the hashed bytes
+    // (`check_link_inputs_are_hashed_resources`); this early look only
+    // decides whether the link bypasses before any input is read.
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
+        .is_ok_and(|()| header == COMPILED_RESOURCE_HEADER)
+}
+
+/// Whether `bytes` begin with [`COMPILED_RESOURCE_HEADER`].
+fn starts_like_compiled_resource(bytes: &[u8]) -> bool {
+    bytes.starts_with(&COMPILED_RESOURCE_HEADER)
+}
+
 /// One MSVC linker option from the closed list in [`msvc_options_are_modeled`].
 /// The linker takes `-` for `/` and ignores the case of option names, and so
 /// does this.
@@ -3102,6 +3224,7 @@ impl<'a> ActionBuilder<'a> {
         if let Some(missing) = required.iter().find(|path| !inputs.contains_key(*path)) {
             return Err(BypassReason::MissingRequiredInput(missing.clone()));
         }
+        self.check_link_inputs_are_hashed_resources(&inputs)?;
         let inputs = inputs
             .into_iter()
             .map(|(path, digest)| InputDescriptor { path, digest })
@@ -3163,6 +3286,35 @@ impl<'a> ActionBuilder<'a> {
             arguments,
             required_inputs,
         })
+    }
+
+    /// Check each resource a `-C link-arg` names against the digest the key
+    /// holds for it. The parser looked at the file's header earlier; an
+    /// object or archive written over it since would carry `/DEFAULTLIB:`
+    /// directives the key cannot see. So the bytes read here must both be a
+    /// compiled resource and hash to the keyed digest, or the link bypasses.
+    fn check_link_inputs_are_hashed_resources(
+        &self,
+        inputs: &BTreeMap<String, CacheDigest>,
+    ) -> Result<(), BypassReason> {
+        for argument in &self.invocation.arguments {
+            let Argument::LinkInput { option, path } = argument else {
+                continue;
+            };
+            let keyed = inputs
+                .get(&self.normalize_input_path(path)?)
+                .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
+            let bytes = std::fs::read(self.context.working_dir.join(path)).map_err(|error| {
+                BypassReason::InputRead {
+                    path: path.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+            if !starts_like_compiled_resource(&bytes) || CacheDigest::blake3(&bytes) != *keyed {
+                return Err(BypassReason::UnmodeledLinkArgument(option.clone()));
+            }
+        }
+        Ok(())
     }
 
     fn validate_mappings(&self) -> Result<(), BypassReason> {
@@ -3243,6 +3395,12 @@ impl<'a> ActionBuilder<'a> {
             Argument::FuseLd(selection) => Ok(format!("--codegen=link-arg=-fuse-ld={selection}")),
             // Keyed as written: the directory is only recorded in the output.
             Argument::Rpath(directory) => Ok(format!("--codegen=link-arg=-Wl,-rpath,{directory}")),
+            // The file is a required input keyed by content; its path
+            // normalizes so another checkout's `OUT_DIR` names the same one.
+            Argument::LinkInput { path, .. } => Ok(format!(
+                "--codegen=link-arg={}",
+                self.normalize_file_path(path)?
+            )),
         }
     }
 
