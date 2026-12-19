@@ -881,8 +881,6 @@ fn symbolic_links_are_recreated_pointing_into_the_copy() {
 fn run_output(unit: &Path, out_dir: &Path, stdout: &str) {
     std::fs::create_dir_all(unit.join("run")).unwrap();
     #[cfg(windows)]
-    invoked_before_now(unit);
-    #[cfg(windows)]
     std::fs::write(
         unit.join(crate::build_script::ARCHIVE_DATES_STAMP),
         crate::build_script::ARCHIVES_REWRITTEN,
@@ -946,17 +944,18 @@ fn a_build_script_file_naming_the_donor_keeps_the_unit_out() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
+    // The script writes its files before its run is recorded.
     let clean = unit(&profile, "serde", "0123456789abcdef");
-    run_output(&clean, &clean.join("out"), "cargo:rerun-if-changed=x\n");
     std::fs::write(clean.join("out/note.txt"), "names no checkout").unwrap();
+    run_output(&clean, &clean.join("out"), "cargo:rerun-if-changed=x\n");
     let naming = unit(&profile, "serde", "fedcba9876543210");
-    run_output(&naming, &naming.join("out"), "cargo:rerun-if-changed=x\n");
     std::fs::create_dir(naming.join("out/build")).unwrap();
     std::fs::write(
         naming.join("out/build/CMakeCache.txt"),
         format!("BUILD_DIR:PATH={}/out/build\n", naming.display()),
     )
     .unwrap();
+    run_output(&naming, &naming.join("out"), "cargo:rerun-if-changed=x\n");
     // A compiler unit has no recorded run, and its outputs are not scanned.
     let compiled = unit(&profile, "serde", "aaaaaaaaaaaaaaaa");
     std::fs::write(
@@ -1547,17 +1546,16 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
     ] {
         let run = unit(&profile, "serde", hash);
         std::fs::create_dir_all(run.join("run")).unwrap();
-        invoked_before_now(&run);
         if let Some(recorded) = recorded {
             std::fs::write(run.join(ARCHIVE_DATES_STAMP), recorded).unwrap();
         }
     }
     // A record from an earlier run: the script ran again after it, without
-    // mbx or with a record that could not be cleared.
+    // mbx or with a record that could not be cleared, and wrote `OUT_DIR`.
     let stale = profile.join("build/serde/5555555555555555");
     std::fs::File::options()
         .write(true)
-        .open(stale.join("run/invoked.timestamp"))
+        .open(stale.join("out/x.d"))
         .unwrap()
         .set_modified(SystemTime::now() + Duration::from_secs(60))
         .unwrap();
@@ -1584,17 +1582,4 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
         // A unit that is not a build-script run is copied either way.
         assert!(build.join("3333333333333333").is_dir(), "{mode:?}");
     }
-}
-
-/// Cargo's stamp for the start of a build script's latest run, an hour ago.
-#[cfg(windows)]
-fn invoked_before_now(unit: &Path) {
-    let invoked = unit.join("run/invoked.timestamp");
-    std::fs::write(&invoked, b"").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&invoked)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(60 * 60))
-        .unwrap();
 }

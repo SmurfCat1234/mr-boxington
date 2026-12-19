@@ -437,16 +437,21 @@ fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
 /// Which dates the archives of a build-script run in `unit` carry, as its
 /// latest run recorded them: `None` when nothing was recorded.
 ///
-/// Cargo stamps `run/invoked.timestamp` before every run of the script, and
-/// mbx writes its record after the run, so a record older than that stamp
-/// belongs to an earlier run: one whose record could not be cleared, or a
-/// later run that did not go through mbx at all.
+/// mbx writes the record once the script and the rewrite are done, so it is
+/// at least as new as every file in `OUT_DIR`. A file newer than it was
+/// written by a later run: one whose record could not be cleared, or one
+/// that did not go through mbx at all. Only mbx's own files are consulted,
+/// not where a given Cargo keeps its run stamps.
 #[cfg(windows)]
 fn recorded_archive_dates(unit: &Path) -> Option<bool> {
     let record = unit.join(crate::build_script::ARCHIVE_DATES_STAMP);
-    let modified = |path: &Path| std::fs::metadata(path).and_then(|metadata| metadata.modified());
-    let invoked = modified(&unit.join("run").join("invoked.timestamp")).ok()?;
-    if modified(&record).ok()? < invoked {
+    let recorded_at = std::fs::metadata(&record)
+        .and_then(|metadata| metadata.modified())
+        .ok()?;
+    if newest_file(&unit.join("out"))
+        .ok()?
+        .is_some_and(|newest| newest > recorded_at)
+    {
         return None;
     }
     let recorded = std::fs::read_to_string(record).ok()?;
@@ -455,6 +460,23 @@ fn recorded_archive_dates(unit: &Path) -> Option<bool> {
         crate::build_script::ARCHIVES_UNTOUCHED => Some(false),
         _ => None,
     }
+}
+
+/// When the most recently modified file below `directory` was modified.
+#[cfg(windows)]
+fn newest_file(directory: &Path) -> std::io::Result<Option<std::time::SystemTime>> {
+    let mut newest = None;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let modified = if file_type.is_dir() {
+            newest_file(&entry.path())?
+        } else {
+            Some(entry.metadata()?.modified()?)
+        };
+        newest = newest.max(modified);
+    }
+    Ok(newest)
 }
 
 /// Whether build scripts in `profile` will have their archive dates
