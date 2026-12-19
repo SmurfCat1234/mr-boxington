@@ -3072,11 +3072,28 @@ fn only_the_selected_compilers_host_is_asked() {
 
 #[test]
 fn only_an_include_without_a_toolsets_headers_gets_the_found_directories() {
-    let path = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+    let root = tempfile::tempdir().unwrap();
+    let directory = |parts: &[&str], header: Option<&str>| {
+        let directory = parts
+            .iter()
+            .fold(root.path().to_path_buf(), |path, part| path.join(part));
+        std::fs::create_dir_all(&directory).unwrap();
+        if let Some(header) = header {
+            std::fs::write(directory.join(header), "").unwrap();
+        }
+        directory
+    };
     let join = |directories: &[PathBuf]| std::env::join_paths(directories).unwrap();
-    let project = path(&["work", "project", "include"]);
-    let toolset = path(&["VS", "VC", "Tools", "MSVC", "14.44", "include"]);
-    let sdk = path(&["Windows Kits", "10", "Include", "10.0.26100.0", "ucrt"]);
+    // A project directory named like a toolset's is still the project's.
+    let project = directory(&["work", "VC", "include"], Some("project.h"));
+    let toolset = directory(
+        &["VS", "VC", "Tools", "MSVC", "14.44", "include"],
+        Some("vcruntime.h"),
+    );
+    let ucrt = directory(
+        &["Windows Kits", "10", "Include", "10.0.26100.0", "ucrt"],
+        Some("corecrt.h"),
+    );
     assert!(!shims::lists_msvc_headers(&join(std::slice::from_ref(
         &project
     ))));
@@ -3084,5 +3101,5 @@ fn only_an_include_without_a_toolsets_headers_gets_the_found_directories() {
         project.clone(),
         toolset
     ])));
-    assert!(shims::lists_msvc_headers(&join(&[project, sdk])));
+    assert!(shims::lists_msvc_headers(&join(&[project, ucrt])));
 }

@@ -87,19 +87,16 @@ impl FoundCompiler {
     }
 }
 
-/// Whether an `INCLUDE` value already lists headers under a Visual Studio
-/// `VC` directory or under `Windows Kits`: whoever set it gave the compiler a
-/// toolset's directories, which must not be put behind the host's.
+/// Whether an `INCLUDE` value already lists a toolset's or the Universal
+/// CRT's headers, told by a header only they ship (`vcruntime.h`,
+/// `corecrt.h`) rather than by a directory's name: whoever set it gave the
+/// compiler those directories, which must not be put behind the host's.
 pub(crate) fn lists_msvc_headers(include: &OsStr) -> bool {
+    const RUNTIME_HEADERS: [&str; 2] = ["vcruntime.h", "corecrt.h"];
     std::env::split_paths(include).any(|directory| {
-        directory.ancestors().any(|ancestor| {
-            ancestor
-                .file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| {
-                    name.eq_ignore_ascii_case("VC") || name.eq_ignore_ascii_case("Windows Kits")
-                })
-        })
+        RUNTIME_HEADERS
+            .iter()
+            .any(|header| directory.join(header).is_file())
     })
 }
 
