@@ -668,8 +668,12 @@ struct Portable {
 /// The workspace root, when `share_workspace_root` asks compilations not to
 /// record their checkout.
 ///
-/// Mapped after `OUT_DIR`, which can lie inside it, so the more specific map
-/// comes first. For cl.exe this is the only way two checkouts compile the
+/// `OUT_DIR` and the working directory can lie inside it, and the more
+/// specific map has to win. The compilers disagree on which map wins: cl.exe
+/// applies the first `/pathmap` that matches, GCC and Clang the last
+/// `-fdebug-prefix-map`. So the root goes after the other values for cl.exe
+/// and before them for the rest. For cl.exe this is the only way two
+/// checkouts compile the
 /// same object: `/pathmap` also rewrites `__FILE__`, and the names cl.exe
 /// gives lambdas hash the source's path, so without the map an object that
 /// uses a lambda differs in every checkout even with no debug information.
@@ -678,6 +682,21 @@ fn shared_workspace_root() -> Option<String> {
     session::share_workspace_root_requested()
         .then(|| std::env::var(session::WORKSPACE_ROOT_ENV).ok())
         .flatten()
+}
+
+/// `specific` with the workspace root placed where the compiler lets the more
+/// specific maps win over it: last for cl.exe, first for GCC and Clang.
+fn ordered_with_workspace_root(
+    family: CcCompilerFamily,
+    specific: impl IntoIterator<Item = String>,
+    root: Option<String>,
+) -> impl Iterator<Item = String> {
+    let (first, last) = if family.is_msvc() {
+        (None, root)
+    } else {
+        (root, None)
+    };
+    first.into_iter().chain(specific).chain(last)
 }
 
 /// What cl.exe needs besides `/pathmap` for the mapping to take effect.
@@ -701,7 +720,7 @@ impl Portable {
         // This working-directory remap is for GCC/Clang debug objects. cl.exe
         // records the paths of its sources and objects, which the maps below
         // cover; its working directory is left unmapped as before.
-        let values = working_dir
+        let specific = working_dir
             .to_str()
             .map(str::to_owned)
             .into_iter()
@@ -712,9 +731,12 @@ impl Portable {
                     .iter()
                     .filter(|_| session::share_out_dir_requested())
                     .filter_map(|name| std::env::var(name).ok()),
-            )
-            .chain(shared_workspace_root());
-        Self::from_values(mappings, family, values)
+            );
+        Self::from_values(
+            mappings,
+            family,
+            ordered_with_workspace_root(family, specific, shared_workspace_root()),
+        )
     }
 
     /// Map each spelling once, retaining distinct aliases needed by the compiler.
