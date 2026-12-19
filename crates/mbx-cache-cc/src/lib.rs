@@ -478,8 +478,9 @@ pub enum CcBypassReason {
     /// The shim could not be told which real compiler to run.
     #[error("no real compiler was pinned for the cc shim")]
     RealCompilerUnpinned,
-    /// A read file expands a timestamp macro, so the object is not a function
-    /// of its inputs.
+    /// A read file, or a `-D`/`/D` definition on the command line, expands a
+    /// timestamp macro, so the object is not a function of its inputs. A
+    /// definition is reported by its argument text.
     #[error("input expands a timestamp macro: {0}")]
     EmbeddedTimestampMacro(PathBuf),
     /// Preprocessed assembly names an input that compiler dependency output
@@ -2556,8 +2557,9 @@ impl<'a> Parser<'a> {
         {
             let flag = &value[..2];
             let definition = self.take_value(flag, Some(rest))?;
-            self.parsed
-                .push(Argument::Plain(format!("{flag}{definition}")));
+            let argument = format!("{flag}{definition}");
+            reject_timestamp_definition(&argument)?;
+            self.parsed.push(Argument::Plain(argument));
             return Ok(());
         }
         if let Some(rest) = value.strip_prefix("-x") {
@@ -2656,6 +2658,17 @@ impl<'a> Parser<'a> {
 /// Conservative parser for the command lines emitted by the `cc` crate for
 /// Microsoft's compiler. It intentionally admits only flags whose effects are
 /// either present in argv or covered by dependency discovery.
+/// Refuse a macro definition whose value expands a timestamp macro, such as
+/// `-DBUILT=__TIME__`. Input files are scanned for these tokens, and a
+/// definition on the command line reaches the compiler just the same.
+fn reject_timestamp_definition(argument: &str) -> Result<(), CcBypassReason> {
+    const TIMESTAMP_MACROS: [&str; 3] = ["__DATE__", "__TIME__", "__TIMESTAMP__"];
+    if TIMESTAMP_MACROS.iter().any(|name| argument.contains(name)) {
+        return Err(CcBypassReason::EmbeddedTimestampMacro(argument.into()));
+    }
+    Ok(())
+}
+
 struct MsvcParser<'a> {
     arguments: &'a [OsString],
     index: usize,
@@ -2846,13 +2859,17 @@ impl<'a> MsvcParser<'a> {
         }
         if matches!(option, "D" | "U") {
             let definition = self.value(value, "")?;
-            self.parsed
-                .push(Argument::Plain(format!("/{option}{definition}")));
+            let argument = format!("/{option}{definition}");
+            reject_timestamp_definition(&argument)?;
+            self.parsed.push(Argument::Plain(argument));
             return Ok(());
         }
         // Definitions and the ordinary code-generation/diagnostic switches
         // produced by cc-rs are self-contained text and can be keyed verbatim.
         let definition = option.starts_with('D') || option.starts_with('U');
+        if definition {
+            reject_timestamp_definition(value)?;
+        }
         let warning = matches!(lower.as_str(), "wall" | "wx" | "wx-")
             || lower
                 .strip_prefix('w')

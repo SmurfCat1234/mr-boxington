@@ -2684,3 +2684,33 @@ fn include_next_in_a_system_header_does_not_keep_the_order() {
     let prediction = invocation.prediction(&context, 0).unwrap();
     assert_eq!(prediction.search_order_dependent, Some(false));
 }
+
+/// A definition that expands a timestamp macro changes the object on every
+/// build, like a header that does, in either spelling of either driver.
+#[test]
+fn timestamp_macro_definitions_bypass() {
+    let cases: [(&[&str], bool); 6] = [
+        (&["-DBUILT=__TIME__", "-c", "a.c", "-o", "a.o"], false),
+        (&["-D", "BUILT=__DATE__", "-c", "a.c", "-o", "a.o"], false),
+        (&["/DBUILT=__TIMESTAMP__", "/Foa.obj", "/c", "a.c"], true),
+        (&["/D", "BUILT=__TIME__", "/Foa.obj", "/c", "a.c"], true),
+        (&["-DFEATURE=1", "-c", "a.c", "-o", "a.o"], false),
+        (&["/DFEATURE=1", "/Foa.obj", "/c", "a.c"], true),
+    ];
+    for (arguments, msvc) in cases {
+        let arguments = argv(arguments);
+        let parsed = if msvc {
+            CcInvocation::parse_msvc(&arguments)
+        } else {
+            CcInvocation::parse(&arguments)
+        };
+        let stamped = arguments
+            .iter()
+            .any(|argument| argument.to_str().unwrap().contains("__"));
+        match parsed {
+            Err(reason) if stamped => assert_eq!(reason.kind(), "embedded-timestamp-macro"),
+            Ok(_) if !stamped => {}
+            other => panic!("{arguments:?}: {other:?}"),
+        }
+    }
+}
