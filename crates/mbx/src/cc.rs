@@ -730,11 +730,25 @@ impl Portable {
             } else {
                 "-fdebug-prefix-map="
             });
-            flag.push(&value);
+            if family.is_msvc() {
+                // cl.exe records paths with backslashes, and Cargo's OUT_DIR
+                // can mix in a forward slash, which /pathmap would not match.
+                flag.push(value.replace('/', "\\"));
+            } else {
+                flag.push(&value);
+            }
             flag.push("=");
             flag.push(&placeholder);
             portable.arguments.push(flag);
             portable.values.push(value);
+        }
+        // cl.exe ignores /pathmap (warning D9007) unless deterministic mode is
+        // on, so without this every object still names the build-script output
+        // directory and is cached for one checkout only.
+        if family.is_msvc() && !portable.arguments.is_empty() {
+            portable
+                .arguments
+                .push("/experimental:deterministic".into());
         }
         portable
     }

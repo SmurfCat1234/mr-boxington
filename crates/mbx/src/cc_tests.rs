@@ -355,10 +355,46 @@ fn duplicate_portable_paths_do_not_change_compiler_arguments() {
             family,
             [root.clone(), root.clone(), child.clone(), child.clone()],
         );
-        assert_eq!(unique.arguments.len(), 2);
+        let maps = unique
+            .arguments
+            .iter()
+            .filter(|argument| *argument != "/experimental:deterministic")
+            .count();
+        assert_eq!(maps, 2);
+        // cl.exe honors /pathmap only in deterministic mode.
+        assert_eq!(
+            unique
+                .arguments
+                .iter()
+                .any(|argument| argument == "/experimental:deterministic"),
+            family.is_msvc()
+        );
         assert_eq!(repeated.arguments, unique.arguments);
         assert_eq!(repeated.values, unique.values);
     }
+}
+
+/// cl.exe writes object paths with backslashes; Cargo's OUT_DIR can carry a
+/// forward slash, and /pathmap matches spellings literally.
+#[cfg(windows)]
+#[test]
+fn msvc_pathmap_spells_the_directory_with_backslashes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mixed = format!(
+        "{}\\build\\crate/0123456789abcdef\\out",
+        directory.path().display()
+    );
+    let mappings = [PathMapping::new(directory.path(), "target")];
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, [mixed.clone()]);
+    let map = portable.arguments[0].to_str().unwrap();
+    let (from, _) = map
+        .strip_prefix("/pathmap:")
+        .unwrap()
+        .split_once('=')
+        .unwrap();
+    assert_eq!(from, mixed.replace('/', "\\"));
+    assert_eq!(portable.values, [mixed]);
+    assert_eq!(portable.arguments[1], "/experimental:deterministic");
 }
 
 #[test]

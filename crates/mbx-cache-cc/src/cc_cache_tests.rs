@@ -1474,7 +1474,12 @@ fn parses_a_typical_msvc_cc_crate_invocation() {
 
 #[test]
 fn msvc_processor_and_floating_point_flags_are_admitted() {
-    for flag in ["/favor:AMD64", "/fp:precise", "/fp:fast"] {
+    for flag in [
+        "/favor:AMD64",
+        "/fp:precise",
+        "/fp:fast",
+        "/experimental:deterministic",
+    ] {
         let arguments = argv(&[flag, "/Foout.obj", "/c", "a.c"]);
         CcInvocation::parse_msvc(&arguments)
             .unwrap_or_else(|reason| panic!("{flag} should be admitted: {reason}"));
