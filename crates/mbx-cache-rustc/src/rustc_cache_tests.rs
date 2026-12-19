@@ -3981,8 +3981,19 @@ fn resource_fixture(contents: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(working_dir.join("main.rs"), "fn main() {}\n").unwrap();
     let resource = out_dir.join("viewer_res.res");
-    std::fs::write(&resource, contents).unwrap();
+    std::fs::write(&resource, compiled_resource(contents)).unwrap();
     (directory, working_dir, resource)
+}
+
+/// A compiled resource file: the empty entry `rc.exe` writes first, then
+/// `contents` standing in for the resources themselves.
+fn compiled_resource(contents: &str) -> Vec<u8> {
+    let mut bytes = vec![
+        0, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0,
+    ];
+    bytes.extend([0; 16]);
+    bytes.extend(contents.as_bytes());
+    bytes
 }
 
 fn linking_a_resource(crate_type: &str, extra: &[&str], resource: &Path) -> Vec<OsString> {
@@ -4058,16 +4069,18 @@ fn msvc_link_input_files_are_keyed_by_content_across_checkouts() {
         expected.digest,
         "a second checkout must have the same key"
     );
-    std::fs::write(&second_resource, "icon v2").unwrap();
+    std::fs::write(&second_resource, compiled_resource("icon v2")).unwrap();
     assert_ne!(
         action_for(second.path(), &second_workspace, &second_resource).digest,
         expected.digest,
         "the resource's contents must be in the key"
     );
 
-    // Every extension `link.exe` reads as an input qualifies, in any case.
-    for name in ["app.lib", "app.OBJ", "app.o", "APP.RES"] {
+    // `embed-resource` names its resource `.lib`; the extension's case does
+    // not matter.
+    for name in ["app.lib", "APP.RES"] {
         let path = first_resource.with_file_name(name);
+        std::fs::write(&path, compiled_resource("icon")).unwrap();
         let invocation = RustcInvocation::parse_with(
             &linking_a_resource("--crate-type=proc-macro", &[], &path),
             native_links(),
@@ -4132,8 +4145,18 @@ fn link_input_files_are_modeled_only_on_an_msvc_link() {
     .unwrap();
     assert!(!library.required_inputs_in(&working_dir).contains(&resource));
 
-    // Not a file `link.exe` reads by extension, or not one the key can place.
+    // An object or an archive can name further libraries in its directives,
+    // so only a compiled resource is an input, whatever the file is called.
+    let directory = resource.parent().unwrap();
+    std::fs::write(directory.join("native.lib"), "!<arch>\n").unwrap();
+    std::fs::write(directory.join("native.obj"), compiled_resource("icon")).unwrap();
+    std::fs::write(directory.join("text.res"), "not a resource").unwrap();
+    // Not a compiled resource, or not one the key can place.
     for flag in [
+        format!("-Clink-arg={}", directory.join("native.lib").display()),
+        format!("-Clink-arg={}", directory.join("native.obj").display()),
+        format!("-Clink-arg={}", directory.join("text.res").display()),
+        format!("-Clink-arg={}", directory.join("missing.res").display()),
         "-Clink-arg=viewer_res.res".to_owned(),
         format!("-Clink-arg={}", resource.with_extension("def").display()),
         format!("-Clink-arg={}", resource.with_extension("").display()),

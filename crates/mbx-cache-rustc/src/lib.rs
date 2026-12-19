@@ -442,10 +442,9 @@ enum Argument {
     /// directory as an `LC_RPATH` load command and never searches it while
     /// linking. The text is therefore the whole input and is keyed as written.
     Rpath(String),
-    /// A `-C link-arg` that is the absolute path of a file an MSVC linker
-    /// reads as an input: a compiled resource, an archive, or an object a
-    /// build script left in its `OUT_DIR`. `option` is the codegen option as
-    /// written. On a native MSVC link the file is a required input, hashed by
+    /// A `-C link-arg` that is the absolute path of a compiled Windows
+    /// resource a build script left in its `OUT_DIR`, which an MSVC linker
+    /// reads as an input. `option` is the codegen option as written. On a native MSVC link the file is a required input, hashed by
     /// content, and its path normalizes like every other path in the key;
     /// anywhere else the option falls back to the text it was written as.
     LinkInput {
@@ -2228,14 +2227,14 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         // A build script that compiles Windows resources (`winresource`,
-        // `embed-resource`) hands the linker the `.res` or `.lib` it wrote
+        // `embed-resource`) hands the linker the `.res` (or `.lib`) it wrote
         // to its `OUT_DIR` by absolute path. The path is parsed rather than
         // keyed as text, so the file can become an input once the link it
         // reaches is known.
         if cfg!(target_env = "msvc")
             && name == "link-arg"
             && let Some(path) = value.strip_prefix("link-arg=")
-            && names_msvc_link_input(path)
+            && names_compiled_resource(path)
         {
             self.parsed.push(Argument::LinkInput {
                 option: value.to_owned(),
@@ -3059,23 +3058,43 @@ fn msvc_export_reads_no_file(option: &str) -> bool {
     })
 }
 
-/// Whether a `-C link-arg` value is the absolute path of a file `link.exe`
-/// reads as an input by its extension: a compiled resource (`.res`), an
-/// archive or import library (`.lib`), or an object (`.obj`, `.o`). An option
-/// starts with `/` or `-`, which no absolute Windows path does, and a relative
-/// path would resolve against a directory the key does not describe.
-fn names_msvc_link_input(value: &str) -> bool {
+/// The empty entry every compiled resource file (`rc.exe /fo`) starts with:
+/// a zero data size, a 32-byte header, and numeric type and name 0.
+/// `link.exe` tells a resource from an object or an archive by these bytes,
+/// not by the file's extension.
+const COMPILED_RESOURCE_HEADER: [u8; 32] = [
+    0, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+];
+
+/// Whether a `-C link-arg` value is the absolute path of a compiled Windows
+/// resource: a `.res` file, or the `.lib` name `embed-resource` gives one,
+/// whose content starts with [`COMPILED_RESOURCE_HEADER`].
+///
+/// A resource holds only data the linker copies into `.rsrc`, so its content
+/// is the whole input. An object or an archive is not accepted: either can
+/// carry `/DEFAULTLIB:` directives that pull in libraries the key never sees.
+/// An option starts with `/` or `-`, which no absolute Windows path does, and
+/// a relative path would resolve against a directory the key does not
+/// describe. A file that cannot be read is not a resource here, so its
+/// option keeps bypassing.
+fn names_compiled_resource(value: &str) -> bool {
     let path = Path::new(value);
-    path.is_absolute()
-        && !value.contains('"')
-        && path
+    if !path.is_absolute()
+        || value.contains('"')
+        || !path
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| {
-                ["res", "lib", "obj", "o"]
-                    .iter()
-                    .any(|known| extension.eq_ignore_ascii_case(known))
+                extension.eq_ignore_ascii_case("res") || extension.eq_ignore_ascii_case("lib")
             })
+    {
+        return false;
+    }
+    let mut header = [0; COMPILED_RESOURCE_HEADER.len()];
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
+        .is_ok_and(|()| header == COMPILED_RESOURCE_HEADER)
 }
 
 /// One MSVC linker option from the closed list in [`msvc_options_are_modeled`].
