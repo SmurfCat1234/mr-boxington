@@ -630,14 +630,19 @@ fn rustc_command(cargo_arguments: &[String]) -> Command {
 
 /// The compiler a build runs: `rustc` when the caller already resolved it,
 /// otherwise `RUSTC` or rustup's `rustc`, under a `+toolchain` when one was
-/// given.
+/// given. The toolchain goes in `RUSTUP_TOOLCHAIN`, as `cargo +toolchain`
+/// passes it on, so a compiler that is not rustup's proxy ignores it rather
+/// than reading it as an input file.
 fn rustc_command_for(rustc: Option<&Path>, toolchain: Option<&str>) -> Command {
-    if let Some(rustc) = rustc {
-        return Command::new(rustc);
-    }
-    let mut command = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    let mut command = match rustc {
+        Some(rustc) => Command::new(rustc),
+        None => Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())),
+    };
     if let Some(toolchain) = toolchain {
-        command.arg(toolchain);
+        command.env(
+            "RUSTUP_TOOLCHAIN",
+            toolchain.strip_prefix('+').unwrap_or(toolchain),
+        );
     }
     command
 }
@@ -678,6 +683,18 @@ fn executable_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toolchain_reaches_any_compiler_as_rustup_toolchain() {
+        let command = rustc_command_for(Some(Path::new("custom-rustc")), Some("+nightly"));
+        assert_eq!(command.get_program(), "custom-rustc");
+        assert_eq!(command.get_args().count(), 0);
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "RUSTUP_TOOLCHAIN" && value == Some(std::ffi::OsStr::new("nightly"))
+        }));
+        let command = rustc_command_for(Some(Path::new("custom-rustc")), None);
+        assert!(command.get_envs().next().is_none());
+    }
 
     #[test]
     fn parses_profiles_without_reading_program_arguments() {
