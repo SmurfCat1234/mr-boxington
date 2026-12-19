@@ -39,12 +39,21 @@ const MSVC_SEARCH_PATHS: [&str; 3] = ["INCLUDE", "LIB", "PATH"];
 /// `LIB` and `PATH` of its own. It does neither for a compiler named in
 /// `HOST_CC`, so the shim standing in for that compiler has to: without them
 /// `cl.exe` finds no standard header.
+///
+/// A developer prompt also names the roots the toolset and the Windows SDK
+/// live under, which is how mbx tells their headers from the build's own and
+/// keys them as system headers. Without those every compile reads a header
+/// from outside a modeled root and is left uncached, so they are supplied as
+/// well, for the shim to set where the environment has none.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FoundCompiler {
     /// The compiler these directories belong to.
     pub(crate) compiler: PathBuf,
     /// Directories to put in front of each variable, in search order.
     pub(crate) prepend: BTreeMap<String, Vec<PathBuf>>,
+    /// Roots a developer prompt would name, set only where nothing does.
+    #[serde(default)]
+    pub(crate) roots: BTreeMap<String, PathBuf>,
 }
 
 impl FoundCompiler {
@@ -54,19 +63,55 @@ impl FoundCompiler {
         &self,
         current: impl Fn(&str) -> Option<OsString>,
     ) -> Vec<(String, OsString)> {
-        self.prepend
+        let prepended = self.prepend.iter().filter_map(|(name, directories)| {
+            let existing = current(name).filter(|value| !value.is_empty());
+            let existing = existing
+                .as_deref()
+                .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let joined = std::env::join_paths(directories.iter().cloned().chain(existing));
+            joined.ok().map(|value| (name.clone(), value))
+        });
+        let roots = self
+            .roots
             .iter()
-            .filter_map(|(name, directories)| {
-                let existing = current(name).filter(|value| !value.is_empty());
-                let existing = existing
-                    .as_deref()
-                    .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
-                    .unwrap_or_default();
-                let joined = std::env::join_paths(directories.iter().cloned().chain(existing));
-                joined.ok().map(|value| (name.clone(), value))
-            })
-            .collect()
+            .filter(|(name, _)| current(name).is_none_or(|value| value.is_empty()))
+            .map(|(name, root)| (name.clone(), root.clone().into_os_string()));
+        prepended.chain(roots).collect()
     }
+}
+
+/// The roots a developer prompt names for a toolset found at `compiler` with
+/// these `INCLUDE` directories.
+///
+/// `VCINSTALLDIR` is the `VC` directory `cl.exe` sits under. The Windows SDK
+/// and the Universal CRT are the `Windows Kits` version directory above the
+/// `include\<version>\um` and `include\<version>\ucrt` directories, which
+/// is where `vcvars` points both variables.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn msvc_roots(compiler: &Path, include: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+    let named = |path: &Path, name: &str| {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|file| file.eq_ignore_ascii_case(name))
+    };
+    let mut roots = BTreeMap::new();
+    if let Some(vc) = compiler.ancestors().skip(1).find(|path| named(path, "VC")) {
+        roots.insert("VCINSTALLDIR".to_string(), vc.to_path_buf());
+    }
+    for (variable, leaf) in [("WindowsSdkDir", "um"), ("UniversalCRTSdkDir", "ucrt")] {
+        let kit = include.iter().find_map(|directory| {
+            if !named(directory, leaf) {
+                return None;
+            }
+            let include = directory.parent()?.parent()?;
+            named(include, "include").then(|| include.parent())?
+        });
+        if let Some(kit) = kit {
+            roots.insert(variable.to_string(), kit.to_path_buf());
+        }
+    }
+    roots
 }
 
 /// The architecture to ask for an MSVC toolset for, when `host` is an MSVC
@@ -100,7 +145,7 @@ pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
     let host = crate::managed_linker::host_target(&[])?;
     let arch = msvc_host_arch(&host)?;
     let tool = find_msvc_tools::find_tool_with_env(arch, "cl.exe", &WithoutSearchPaths)?;
-    let prepend = tool
+    let prepend: BTreeMap<String, Vec<PathBuf>> = tool
         .env()
         .into_iter()
         .filter_map(|(name, value)| {
@@ -110,9 +155,17 @@ pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
                 .then(|| (name.to_owned(), std::env::split_paths(value).collect()))
         })
         .collect();
+    let roots = msvc_roots(
+        tool.path(),
+        prepend
+            .get("INCLUDE")
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
     Some(FoundCompiler {
         compiler: tool.path().to_path_buf(),
         prepend,
+        roots,
     })
 }
 

@@ -2901,6 +2901,7 @@ fn a_compiler_found_outside_path_hands_its_shim_its_directories() {
     let found = shims::FoundCompiler {
         compiler: PathBuf::from(r"C:\VS\bin\Hostx64\x64\cl.exe"),
         prepend: BTreeMap::from([("INCLUDE".to_string(), vec![PathBuf::from(r"C:\VS\include")])]),
+        roots: BTreeMap::from([("VCINSTALLDIR".to_string(), PathBuf::from(r"C:\VS"))]),
     };
     let mut shims = CcShims {
         cc: Some((PathBuf::from("/session/mbx-c"), found.compiler.clone())),
@@ -2936,11 +2937,17 @@ fn found_compiler_directories_go_in_front_of_existing_ones() {
             ("INCLUDE".to_string(), vec![first.clone(), second.clone()]),
             ("LIB".to_string(), vec![first.clone()]),
         ]),
+        roots: BTreeMap::from([
+            ("VCINSTALLDIR".to_string(), PathBuf::from("vc")),
+            ("WindowsSdkDir".to_string(), PathBuf::from("kit")),
+        ]),
     };
     let existing = std::env::join_paths([PathBuf::from("existing")]).unwrap();
+    // A root the environment already names is left as it is.
     let values = found.values(|name| match name {
         "INCLUDE" => Some(existing.clone()),
         "LIB" => Some(OsString::new()),
+        "WindowsSdkDir" => Some(OsString::from("the prompt's")),
         _ => None,
     });
     assert_eq!(
@@ -2951,8 +2958,35 @@ fn found_compiler_directories_go_in_front_of_existing_ones() {
                 std::env::join_paths([first.clone(), second, PathBuf::from("existing")]).unwrap()
             ),
             ("LIB".to_string(), std::env::join_paths([first]).unwrap()),
+            ("VCINSTALLDIR".to_string(), OsString::from("vc")),
         ]
     );
+}
+
+/// The roots come from where the toolset and the SDK headers are, as `vcvars`
+/// names them, so their headers are keyed as system headers.
+#[test]
+fn msvc_roots_are_where_vcvars_would_point() {
+    let vs = Path::new("C:/VS/2022/Community");
+    let kits = Path::new("C:/Kits/10");
+    let compiler = vs.join("VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe");
+    let include = [
+        vs.join("VC/Tools/MSVC/14.44.35207/include"),
+        kits.join("include/10.0.26100.0/ucrt"),
+        kits.join("include/10.0.26100.0/shared"),
+        kits.join("include/10.0.26100.0/um"),
+    ];
+    let roots = shims::msvc_roots(&compiler, &include);
+    assert_eq!(
+        roots,
+        BTreeMap::from([
+            ("UniversalCRTSdkDir".to_string(), kits.to_path_buf()),
+            ("VCINSTALLDIR".to_string(), vs.join("VC")),
+            ("WindowsSdkDir".to_string(), kits.to_path_buf()),
+        ])
+    );
+    // Nothing is guessed for a layout that is not Visual Studio's.
+    assert!(shims::msvc_roots(Path::new("C:/tools/cl.exe"), &[]).is_empty());
 }
 
 /// Only an MSVC host is handed `cl.exe`: `HOST_CC` reaches every host compile,
@@ -2992,6 +3026,12 @@ fn visual_studio_is_found_where_the_cc_crate_finds_it() {
         assert!(
             found.prepend.get(name).is_some_and(|dirs| !dirs.is_empty()),
             "{name} has directories"
+        );
+    }
+    for name in ["VCINSTALLDIR", "WindowsSdkDir", "UniversalCRTSdkDir"] {
+        assert!(
+            found.roots.get(name).is_some_and(|root| root.is_dir()),
+            "{name} is found"
         );
     }
 }
