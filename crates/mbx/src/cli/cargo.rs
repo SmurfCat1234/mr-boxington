@@ -1804,10 +1804,11 @@ fn selected_rustc(arguments: &[String], rustc: Option<&Path>) -> crate::session:
 pub(super) struct UnknownRustc;
 
 /// The compiler Cargo's `build.rustc` names, by Cargo's precedence: the last
-/// `--config` value that sets it, then `CARGO_BUILD_RUSTC`, then configuration
-/// files. `None` when nothing names one. [`UnknownRustc`] when a `--config`
-/// file could set it, since such a file resolves its paths and includes by
-/// rules not modeled here, or when the configuration cannot be read.
+/// `--config` that sets it, then `CARGO_BUILD_RUSTC`, then the configuration
+/// files where Cargo runs (`-C` included). `None` when nothing names one.
+/// [`UnknownRustc`] when the last `--config` that could set it is a file,
+/// since a file resolves its paths and includes by rules not modeled here, or
+/// when the configuration cannot be read.
 pub(super) fn configured_rustc(
     working_dir: &Path,
     arguments: &[String],
@@ -1832,7 +1833,8 @@ pub(super) fn configured_rustc(
                 .and_then(toml::Value::as_table)
                 .is_some_and(|build| build.contains_key("rustc"));
             if names_rustc || table.contains_key("include") {
-                return Err(UnknownRustc);
+                // A later `--config` value still overrides it.
+                from_cli = Some(Err(UnknownRustc));
             }
             continue;
         }
@@ -1844,10 +1846,11 @@ pub(super) fn configured_rustc(
             .and_then(|build| build.get("rustc"))
             .map(|rustc| rustc.as_str().map(PathBuf::from));
         if let Some(rustc) = rustc {
-            from_cli = Some(rustc.ok_or(UnknownRustc)?);
+            from_cli = Some(rustc.ok_or(UnknownRustc));
         }
     }
     if let Some(rustc) = from_cli {
+        let rustc = rustc?;
         // Cargo reads a path in a command-line value from where it runs; a bare
         // name is looked up on PATH.
         let has_separator = rustc.components().count() > 1;
@@ -1857,7 +1860,7 @@ pub(super) fn configured_rustc(
             rustc
         }));
     }
-    super::launch::load_invocation_config(working_dir, arguments, environment)
+    super::launch::load_invocation_config(&cwd, arguments, environment)
         .map(|config| config.build.rustc)
         .map_err(|_| UnknownRustc)
 }

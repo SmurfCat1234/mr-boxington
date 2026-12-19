@@ -1396,6 +1396,44 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
         configured_rustc(root, &arguments(&["--config=missing.toml", "build"]), &none),
         Err(UnknownRustc)
     );
+    // A value after such a file overrides it, and one before it does not.
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&[
+                "--config=compiler.toml",
+                "--config",
+                "build.rustc='after'",
+                "build"
+            ]),
+            &none
+        ),
+        Ok(Some(PathBuf::from("after")))
+    );
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&[
+                "--config",
+                "build.rustc='before'",
+                "--config=compiler.toml",
+                "build"
+            ]),
+            &none
+        ),
+        Err(UnknownRustc)
+    );
+    // Configuration files are read where `-C` points Cargo.
+    std::fs::create_dir_all(root.join("elsewhere/.cargo")).unwrap();
+    std::fs::write(
+        root.join("elsewhere/.cargo/config.toml"),
+        "[build]\nrustc = \"from-elsewhere\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        configured_rustc(root, &arguments(&["-C", "elsewhere", "build"]), &none),
+        Ok(Some(PathBuf::from("from-elsewhere")))
+    );
     std::fs::write(root.join("jobs.toml"), "[build]\njobs = 2\n").unwrap();
     assert_eq!(
         configured_rustc(root, &arguments(&["--config=jobs.toml", "build"]), &none),
