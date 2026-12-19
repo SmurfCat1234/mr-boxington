@@ -1435,9 +1435,10 @@ fn build_action(
 /// Read Cargo's recorded stdout, even when execution caching is disabled or
 /// Cargo ran the build script outside mbx.
 ///
-/// A compilation that can run no proc macro reads only what its dep-info
-/// records, so for it the watched files' contents add nothing but the
-/// checkout's own history (a `.git/logs/HEAD` differs in every clone); see
+/// A compilation that can run no proc macro has no reason to read a
+/// repository's git metadata, so for it the contents of watched paths inside
+/// a `.git` directory add nothing but the checkout's own history (a
+/// `.git/logs/HEAD` differs in every clone); see
 /// [`CompilationInputs::for_package`].
 pub(crate) struct CompilationInputs {
     pub(crate) input: mbx_cache_rustc::ActionInput,
@@ -1449,7 +1450,7 @@ pub(crate) struct CompilationInputs {
     mappings: Vec<PathMapping>,
     implicit_package: bool,
     compiler_directories: Vec<PathBuf>,
-    /// Whether the contents of the watched paths enter the key: false when
+    /// Whether the contents of watched git metadata enter the key: false when
     /// the compilation can run no proc macro.
     watched_contents: bool,
 }
@@ -1459,9 +1460,13 @@ impl CompilationInputs {
     /// when a nested Cargo invocation compiles a package without a build script.
     ///
     /// `proc_macros_possible` is false when the compilation can run no proc
-    /// macro (see `session::runs_no_proc_macro`). Then only rustc reads files,
-    /// and its dep-info already keys each one it reads, so the watched paths'
-    /// contents stay out of the key. The declared variables stay in.
+    /// macro (see `session::runs_no_proc_macro`). Then the contents of watched
+    /// paths inside a `.git` directory stay out of the key; their declared
+    /// paths stay in (see [`is_git_metadata`]). Only a proc macro would read git metadata: rustc reads
+    /// it only by an `include_*!` (which dep-info keys) or an assembler
+    /// directive, and nothing embeds a reflog that way. Other watched paths,
+    /// which an assembler `.incbin` or an unread module candidate can depend
+    /// on, stay keyed by contents, as do the declared variables.
     pub(crate) fn for_package(
         out_dir: &Path,
         manifest_dir: &Path,
@@ -1577,6 +1582,8 @@ impl CompilationInputs {
         };
         let mut inputs = BTreeMap::new();
         let mut environment = BTreeMap::new();
+        // Watched git metadata whose contents stay out of the key.
+        let mut git_metadata = BTreeSet::new();
         for line in stdout.lines() {
             let Some(directive) = line
                 .strip_prefix("cargo::")
@@ -1590,7 +1597,8 @@ impl CompilationInputs {
                 if path.is_empty() {
                     bail!("build script declares an always-changing input");
                 }
-                if !self.watched_contents {
+                if !self.watched_contents && is_git_metadata(&self.manifest_dir.join(path)) {
+                    git_metadata.insert(normalize_environment_value(path, &self.mappings));
                     continue;
                 }
                 let tree = InputTree::read(
@@ -1627,14 +1635,8 @@ impl CompilationInputs {
                 environment.insert(name, value);
             }
         }
-        let implicit_package = inputs.is_empty() && environment.is_empty();
-        if !self.watched_contents {
-            // Nothing but rustc reads files; dep-info keys what it read.
-            return Ok((
-                CacheDigest::blake3(&canonical_json(&(environment, "dep-info only"))?),
-                implicit_package,
-            ));
-        }
+        let implicit_package =
+            inputs.is_empty() && environment.is_empty() && git_metadata.is_empty();
         if implicit_package {
             inputs.insert(
                 "${build_script_manifest_dir}".into(),
@@ -1662,10 +1664,13 @@ impl CompilationInputs {
             .into_iter()
             .map(|(path, tree)| Ok((path, tree.state(&mut |path| Ok(files[path].clone()))?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok((
-            CacheDigest::blake3(&canonical_json(&(inputs, environment))?),
-            implicit_package,
-        ))
+        // Keys without skipped git metadata stay as earlier versions wrote them.
+        let digest = if git_metadata.is_empty() {
+            CacheDigest::blake3(&canonical_json(&(inputs, environment))?)
+        } else {
+            CacheDigest::blake3(&canonical_json(&(inputs, environment, git_metadata))?)
+        };
+        Ok((digest, implicit_package))
     }
 
     /// Check the current bytes independently of any cached discovery digests.
@@ -3391,6 +3396,27 @@ mod tests {
         // An always-changing declaration still has no finite key.
         let always = checkout("", "cargo:rerun-if-changed=\n");
         assert!(CompilationInputs::for_package(&always.1, always.0.path(), false).is_err());
+        // A watched file outside git metadata stays keyed by contents: an
+        // assembler `.incbin` can read it without dep-info recording it.
+        let asset = |contents: &str| {
+            let checkout = checkout(
+                "0 1 clone 1797604964\n",
+                "cargo:rerun-if-changed=asset.bin\n",
+            );
+            std::fs::write(checkout.0.path().join("asset.bin"), contents).unwrap();
+            checkout
+        };
+        assert_ne!(digest(&asset("one"), false), digest(&asset("two"), false));
+        // A script that declares nothing still keys its package tree.
+        let implicit = |source: &str| {
+            let checkout = checkout("0 1 clone 1797604964\n", "");
+            std::fs::write(checkout.0.path().join("build.rs"), source).unwrap();
+            checkout
+        };
+        assert_ne!(
+            digest(&implicit("fn main() {}\n"), false),
+            digest(&implicit("fn main() { }\n"), false)
+        );
     }
 
     #[test]

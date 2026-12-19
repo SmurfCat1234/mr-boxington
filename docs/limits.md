@@ -43,11 +43,14 @@ The package's own Rust compilations are keyed on the same declarations, because
 a proc macro can read a declared file without recording it in dep-info. A
 library compilation that takes no `--extern` and no `-L` path rustc loads
 crates from (only `dependency`, `native` and `framework` paths) can run no proc
-macro, so its key
-keeps the declared environment values but leaves the declared files' contents
-to rustc's dep-info. A file that only steers reruns, such as the
-`.git/logs/HEAD` a version script watches, then no longer keeps two clones of
-the same commit from sharing the library and the crates built on it.
+macro. For it, watched git metadata (paths inside a `.git` entry or a git
+directory) is keyed by path but
+not by contents, so a version script's `.git/HEAD` or `.git/logs/HEAD`, whose
+reflog differs in every clone, no longer keeps two clones of the same commit
+from sharing the library and the crates built on it. Other watched paths stay
+keyed by contents, since an assembler `.incbin` or `.include` can read a file
+rustc's dep-info does not record. A library that embeds git metadata through
+such a directive is not covered.
 
 The action key also records which of the absolute `rustc-link-search`
 directories that the script printed outside `OUT_DIR` exist. A script can

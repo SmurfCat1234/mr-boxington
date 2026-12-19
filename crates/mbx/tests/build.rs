@@ -269,24 +269,6 @@ fn write_project(directory: &Path) {
     write_named_project(directory, "fixture");
 }
 
-/// `CARGO_ENCODED_RUSTFLAGS` that give every compilation an extern: a small
-/// rlib built in `directory`. Any extern can carry a proc macro, so mbx keys
-/// a library compiled with one on its build script's watched contents. The
-/// encoded form keeps a path with a space in one argument.
-fn possible_proc_macro(directory: &Path) -> String {
-    let source = directory.join("helper.rs");
-    std::fs::write(&source, "pub fn helper() {}\n").unwrap();
-    let rlib = directory.join("libhelper.rlib");
-    let status = Command::new(which::which("rustc").unwrap())
-        .args(["--crate-type", "rlib", "--crate-name", "helper", "-o"])
-        .arg(&rlib)
-        .arg(&source)
-        .status()
-        .expect("rustc should run");
-    assert!(status.success(), "the helper rlib should build");
-    format!("--extern\u{1f}helper={}", rlib.display())
-}
-
 /// Write the fixture under `name`.
 ///
 /// The name reaches the lockfile, and the lockfile is what the build identity
@@ -5769,13 +5751,9 @@ pub fn embed(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
 /// Watching the package root must retain successful rustc outputs even when
 /// compilation writes into a default or custom target directory inside it.
-///
-/// An extern lets the library load a proc macro, so the watched tree stays
-/// in its key and overlaps the outputs. Without one, rustc's dep-info alone
-/// keys the library, and the overlap no longer matters.
 #[test]
 fn build_script_watching_compiler_outputs_keeps_successful_results() {
-    for (custom_target, proc_macros) in [(false, true), (true, true), (false, false)] {
+    for custom_target in [false, true] {
         let store = tempfile::tempdir().unwrap();
         let reports = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -5789,11 +5767,6 @@ fn build_script_watching_compiler_outputs_keeps_successful_results() {
             .path()
             .join(if custom_target { "artifacts" } else { "target" });
         let target_name = target.to_str().unwrap();
-        let externs = possible_proc_macro(reports.path());
-        let mut settings = vec![("MBX_INCREMENTAL", "0"), ("CARGO_TARGET_DIR", target_name)];
-        if proc_macros {
-            settings.push(("CARGO_ENCODED_RUSTFLAGS", externs.as_str()));
-        }
         for run in ["first", "second"] {
             if run == "second" {
                 std::fs::write(project.path().join("src/lib.rs"), "pub fn changed() {}\n").unwrap();
@@ -5803,16 +5776,15 @@ fn build_script_watching_compiler_outputs_keeps_successful_results() {
                 store.path(),
                 &reports.path().join(format!("{run}.json")),
                 &["build", "--offline"],
-                &settings,
+                &[("MBX_INCREMENTAL", "0"), ("CARGO_TARGET_DIR", target_name)],
             );
             assert!(fixture_rlib_exists(&target.join("debug")));
-            let overlaps = stats["bypasses"]["build-script-input-overlaps-outputs"]
-                .as_u64()
-                .unwrap_or(0);
-            assert_eq!(
-                overlaps > 0,
-                proc_macros,
-                "overlap should have a specific bypass reason only when the watched tree is keyed: {stats}\n{stderr}"
+            assert!(
+                stats["bypasses"]["build-script-input-overlaps-outputs"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0,
+                "overlap should have a specific bypass reason: {stats}\n{stderr}"
             );
             assert!(
                 stats["bypasses"].get("other").is_none(),
@@ -9553,10 +9525,7 @@ exit "$status"
     permissions.set_mode(0o755);
     std::fs::set_permissions(&wrapper, permissions).unwrap();
     let rustc = which::which("rustc").unwrap();
-    // Without a possible proc macro the package tree would not be keyed.
-    let externs = possible_proc_macro(reports.path());
     let settings = [
-        ("CARGO_ENCODED_RUSTFLAGS", externs.as_str()),
         ("MBX_INCREMENTAL", "0"),
         // Stored without state, so verification has a result to audit.
         ("MBX_SHARED_INCREMENTAL", "0"),
