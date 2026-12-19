@@ -122,6 +122,21 @@ fn recursive_manifests_drop_directories_an_ancestor_already_covers() {
     assert_eq!(minimal_manifest_directories(directories), [generated, root]);
 }
 
+/// cl.exe lists the headers it read in lower case while `/I` keeps the
+/// caller's spelling. On Windows both name one directory, so the nested one
+/// is covered either way and publication and replay agree.
+#[cfg(windows)]
+#[test]
+fn manifest_directories_cover_differently_cased_descendants_on_windows() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().join("Include");
+    std::fs::create_dir_all(root.join("Ogg")).expect("nested include directory");
+    let lowered = PathBuf::from(root.join("Ogg").to_str().unwrap().to_lowercase());
+    let directories = BTreeSet::from([root.clone(), lowered]);
+
+    assert_eq!(minimal_manifest_directories(directories), [root]);
+}
+
 #[test]
 fn a_parent_path_does_not_cover_a_directory_that_escapes_through_dot_dot() {
     let workspace = tempfile::tempdir().expect("tempdir");

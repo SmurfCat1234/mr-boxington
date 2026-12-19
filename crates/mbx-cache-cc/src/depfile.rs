@@ -622,6 +622,14 @@ fn manifest_directory_identity(directory: &Path) -> Option<PathBuf> {
             component => normalized.push(component.as_os_str()),
         }
     }
+    // Windows paths are case-insensitive, and cl.exe reports the headers it
+    // read in lower case while `/I` keeps the caller's spelling. Comparing
+    // as spelled would keep a covered directory on publication and drop it
+    // when the prediction is replayed, so the two keys would never agree.
+    #[cfg(windows)]
+    if let Some(lower) = normalized.to_str().map(str::to_lowercase) {
+        normalized = PathBuf::from(lower);
+    }
     Some(normalized)
 }
 
