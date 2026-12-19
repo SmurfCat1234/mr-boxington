@@ -3102,9 +3102,17 @@ fn names_a_resource_file(value: &str) -> bool {
 /// bypassing.
 fn is_compiled_resource(path: &Path) -> bool {
     let mut header = [0; COMPILED_RESOURCE_HEADER.len()];
+    // The key is checked again against the hashed bytes
+    // (`check_link_inputs_are_hashed_resources`); this early look only
+    // decides whether the link bypasses before any input is read.
     std::fs::File::open(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
         .is_ok_and(|()| header == COMPILED_RESOURCE_HEADER)
+}
+
+/// Whether `bytes` begin with [`COMPILED_RESOURCE_HEADER`].
+fn starts_like_compiled_resource(bytes: &[u8]) -> bool {
+    bytes.starts_with(&COMPILED_RESOURCE_HEADER)
 }
 
 /// One MSVC linker option from the closed list in [`msvc_options_are_modeled`].
@@ -3216,6 +3224,7 @@ impl<'a> ActionBuilder<'a> {
         if let Some(missing) = required.iter().find(|path| !inputs.contains_key(*path)) {
             return Err(BypassReason::MissingRequiredInput(missing.clone()));
         }
+        self.check_link_inputs_are_hashed_resources(&inputs)?;
         let inputs = inputs
             .into_iter()
             .map(|(path, digest)| InputDescriptor { path, digest })
@@ -3277,6 +3286,35 @@ impl<'a> ActionBuilder<'a> {
             arguments,
             required_inputs,
         })
+    }
+
+    /// Check each resource a `-C link-arg` names against the digest the key
+    /// holds for it. The parser looked at the file's header earlier; an
+    /// object or archive written over it since would carry `/DEFAULTLIB:`
+    /// directives the key cannot see. So the bytes read here must both be a
+    /// compiled resource and hash to the keyed digest, or the link bypasses.
+    fn check_link_inputs_are_hashed_resources(
+        &self,
+        inputs: &BTreeMap<String, CacheDigest>,
+    ) -> Result<(), BypassReason> {
+        for argument in &self.invocation.arguments {
+            let Argument::LinkInput { option, path } = argument else {
+                continue;
+            };
+            let keyed = inputs
+                .get(&self.normalize_input_path(path)?)
+                .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
+            let bytes = std::fs::read(self.context.working_dir.join(path)).map_err(|error| {
+                BypassReason::InputRead {
+                    path: path.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+            if !starts_like_compiled_resource(&bytes) || CacheDigest::blake3(&bytes) != *keyed {
+                return Err(BypassReason::UnmodeledLinkArgument(option.clone()));
+            }
+        }
+        Ok(())
     }
 
     fn validate_mappings(&self) -> Result<(), BypassReason> {

@@ -4076,6 +4076,50 @@ fn msvc_link_input_files_are_keyed_by_content_across_checkouts() {
         "the resource's contents must be in the key"
     );
 
+    // The key is built from the bytes the action hashes, so they must still
+    // be a resource with that digest: a stale digest, or an archive written
+    // over the resource after the arguments were parsed, bypasses.
+    let invocation = RustcInvocation::parse_with(
+        &linking_a_resource("--crate-type=bin", &[], &first_resource),
+        native_links(),
+    )
+    .unwrap();
+    let keyed_with = |keyed: CacheDigest| {
+        invocation.action_linked_by(
+            ActionContext {
+                working_dir: first_workspace.clone(),
+                path_mappings: vec![
+                    PathMapping::new(first.path().join("target"), "target"),
+                    PathMapping::new(&first_workspace, "workspace"),
+                ],
+                inputs: vec![
+                    ActionInput {
+                        path: first_workspace.join("main.rs"),
+                        digest: digest("source"),
+                    },
+                    ActionInput {
+                        path: first_resource.clone(),
+                        digest: keyed,
+                    },
+                ],
+                ..context(&[])
+            },
+            Some(test_linker()),
+        )
+    };
+    let option = format!("link-arg={}", first_resource.display());
+    assert_eq!(
+        keyed_with(CacheDigest::blake3(&compiled_resource("other icon"))).map(|_| ()),
+        Err(BypassReason::UnmodeledLinkArgument(option.clone())),
+        "a digest of other bytes must not key this resource"
+    );
+    std::fs::write(&first_resource, "!<arch>\n").unwrap();
+    assert_eq!(
+        keyed_with(CacheDigest::blake3_file(&first_resource).unwrap()).map(|_| ()),
+        Err(BypassReason::UnmodeledLinkArgument(option)),
+        "an archive written over the resource must not be keyed as one"
+    );
+
     // `embed-resource` names its resource `.lib`; the extension's case does
     // not matter.
     for name in ["app.lib", "APP.RES"] {
