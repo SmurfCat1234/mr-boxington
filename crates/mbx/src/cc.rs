@@ -665,6 +665,9 @@ struct Portable {
     values: Vec<String>,
 }
 
+/// What cl.exe needs besides `/pathmap` for the mapping to take effect.
+pub(crate) const MSVC_DETERMINISTIC: [&str; 2] = ["/experimental:deterministic", "/wd5048"];
+
 impl Portable {
     /// Normalize debug paths for the working directory and shared build outputs.
     fn detect(mappings: &[PathMapping], family: CcCompilerFamily, working_dir: &Path) -> Self {
@@ -744,11 +747,13 @@ impl Portable {
         }
         // cl.exe ignores /pathmap (warning D9007) unless deterministic mode is
         // on, so without this every object still names the build-script output
-        // directory and is cached for one checkout only.
+        // directory and is cached for one checkout only. Deterministic mode
+        // also warns (C5048) on __DATE__ and __TIME__, which /WX would turn
+        // into a failed build; such a compilation is still never cached.
         if family.is_msvc() && !portable.arguments.is_empty() {
             portable
                 .arguments
-                .push("/experimental:deterministic".into());
+                .extend(MSVC_DETERMINISTIC.map(std::ffi::OsString::from));
         }
         portable
     }

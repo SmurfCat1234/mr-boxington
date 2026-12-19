@@ -358,7 +358,7 @@ fn duplicate_portable_paths_do_not_change_compiler_arguments() {
         let maps = unique
             .arguments
             .iter()
-            .filter(|argument| *argument != "/experimental:deterministic")
+            .filter(|argument| !MSVC_DETERMINISTIC.iter().any(|flag| *argument == *flag))
             .count();
         assert_eq!(maps, 2);
         // cl.exe honors /pathmap only in deterministic mode.
@@ -394,7 +394,7 @@ fn msvc_pathmap_spells_the_directory_with_backslashes() {
         .unwrap();
     assert_eq!(from, mixed.replace('/', "\\"));
     assert_eq!(portable.values, [mixed]);
-    assert_eq!(portable.arguments[1], "/experimental:deterministic");
+    assert_eq!(portable.arguments[1..], MSVC_DETERMINISTIC);
 }
 
 #[test]

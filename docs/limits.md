@@ -426,7 +426,9 @@ records the same placeholder the key does and two target directories produce
 the same bytes. For MSVC the equivalent is `/pathmap`, which `cl.exe` honors
 only together with `/experimental:deterministic`, so mbx passes both. Unlike
 `-fdebug-prefix-map`, `/pathmap` also rewrites `__FILE__` in files under
-`OUT_DIR`, and deterministic mode warns about `__DATE__` and `__TIME__`.
+`OUT_DIR`. Deterministic mode warns (C5048) about `__DATE__` and `__TIME__`;
+mbx turns that warning off so `/WX` builds still compile, and a compilation
+that uses either macro is not cached.
 
 An object that still embeds a path is stored under a key tied to the roots it
 names. One that names only a path outside the checkout, such as a registry

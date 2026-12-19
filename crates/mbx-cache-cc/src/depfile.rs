@@ -579,7 +579,7 @@ fn minimal_manifest_directories(directories: BTreeSet<PathBuf>) -> Vec<PathBuf> 
             .components()
             .count()
             .cmp(&right_key.components().count())
-            .then_with(|| folded_spelling(left_key).cmp(&folded_spelling(right_key)))
+            .then_with(|| folded_order(left_key, right_key))
             .then_with(|| left_normalized.cmp(right_normalized))
             .then_with(|| left.cmp(right))
     });
@@ -621,6 +621,16 @@ fn manifest_directory_identity(directory: &Path) -> Option<PathBuf> {
         }
     }
     Some(normalized)
+}
+
+/// On Windows, order by folded spelling first; elsewhere keep the order the
+/// keys have always had.
+fn folded_order(left: &Path, right: &Path) -> std::cmp::Ordering {
+    if cfg!(windows) {
+        folded_spelling(left).cmp(&folded_spelling(right))
+    } else {
+        std::cmp::Ordering::Equal
+    }
 }
 
 /// The spelling directories are ordered by. On Windows, where cl.exe reports
