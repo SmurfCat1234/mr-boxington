@@ -356,6 +356,11 @@ fn seed_profile(
     } else {
         None
     };
+    // Pinned before any unit is copied, so no copied launcher is ever without
+    // the mbx it starts. A binary that cannot be pinned leaves the profile to
+    // Cargo, as a donor that is busy does.
+    #[cfg(mbx_build_script_launcher)]
+    pin_donor_shims(source, destination)?;
     let mut units = 0;
     for package in subdirectories(&source.join("build")) {
         let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
@@ -381,10 +386,6 @@ fn seed_profile(
             }
         }
     }
-    #[cfg(mbx_build_script_launcher)]
-    if units > 0 {
-        pin_donor_shims(source, destination);
-    }
     Ok(Copied::Units(units))
 }
 
@@ -395,29 +396,26 @@ fn seed_profile(
 /// no archive policy. Unix retargets each launcher as it is copied; here the
 /// donor profile's pinned binaries are linked beside this profile instead.
 #[cfg(mbx_build_script_launcher)]
-fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
+fn pin_donor_shims(donor_profile: &Path, profile: &Path) -> std::io::Result<()> {
     use crate::build_script_launcher::SHIMS_DIRECTORY;
 
+    let name = format!("mbx{}", std::env::consts::EXE_SUFFIX);
     for pinned in subdirectories(&donor_profile.join(SHIMS_DIRECTORY)) {
         let Some(identity) = pinned.file_name() else {
             continue;
         };
-        let name = format!("mbx{}", std::env::consts::EXE_SUFFIX);
         let from = pinned.join(&name);
-        let to = profile.join(SHIMS_DIRECTORY).join(identity).join(&name);
-        if !from.is_file() || to.exists() {
-            continue;
-        }
-        let linked = to
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| {
-                std::fs::hard_link(&from, &to).or_else(|_| std::fs::copy(&from, &to).map(drop))
-            });
-        if let Err(error) = linked {
-            log::debug!("did not pin {}: {error}", to.display());
+        if from.is_file() {
+            // Hard-linked where it can be, otherwise copied and published by
+            // rename, so an interrupted copy never leaves a partial binary
+            // under the name a launcher runs.
+            crate::build_script::install_pinned_binary(
+                &from,
+                &profile.join(SHIMS_DIRECTORY).join(identity).join(&name),
+            )?;
         }
     }
+    Ok(())
 }
 
 fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {
