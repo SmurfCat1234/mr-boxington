@@ -536,6 +536,42 @@ fn apply_ar_determinism(command: &mut Command) {
     }
 }
 
+/// Give the archives a build script left in `OUT_DIR` the dates
+/// `lib.exe /Brepro` would have, under the same policy as `ZERO_AR_DATE`.
+///
+/// Windows only: MSVC's `lib.exe` is the archiver that stamps the clock with
+/// no way to ask it not to from the environment. Without this, every run of a
+/// `cc` build script hands Cargo a new archive digest even when every object
+/// in it was restored, and everything that links it misses.
+fn normalize_out_dir_archives() {
+    if !cfg!(windows) {
+        return;
+    }
+    let inherited = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
+    if !crate::ar::normalizes(ar_mode(), ar_profile().as_deref(), inherited) {
+        return;
+    }
+    let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let Ok(files) = walk_files(&out_dir) else {
+        return;
+    };
+    for path in files {
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if crate::ar::normalize_member_dates(&mut bytes)
+            && let Err(error) = std::fs::write(&path, &bytes)
+        {
+            session::report_shim_warning(&format!(
+                "archive dates in {} were not normalized: {error}",
+                path.display()
+            ));
+        }
+    }
+}
+
 fn ar_mode() -> ArDeterminism {
     std::env::var(session::AR_DETERMINISM_ENV).map_or_else(
         |_| ArDeterminism::default(),
@@ -583,7 +619,12 @@ pub(crate) fn run_real() -> ExitCode {
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
     apply_ar_determinism(&mut command);
     match command.status() {
-        Ok(status) => crate::materialize::exit_code(status),
+        Ok(status) => {
+            if status.success() {
+                normalize_out_dir_archives();
+            }
+            crate::materialize::exit_code(status)
+        }
         Err(error) => {
             eprintln!("mbx[error]: failed to execute the build script: {error}");
             ExitCode::FAILURE
@@ -669,6 +710,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     if !output.status.success() {
         return Ok(crate::materialize::exit_code(output.status));
     }
+    normalize_out_dir_archives();
 
     let caching = (|| -> Result<()> {
         let CheckoutHead::Read(commit) = &head else {

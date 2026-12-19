@@ -68,6 +68,59 @@ impl ArDeterminism {
     }
 }
 
+/// The date `lib.exe /Brepro` writes in every archive member header.
+const REPRODUCIBLE_DATE: &[u8; 12] = b"-1          ";
+
+/// Rewrite the member-header dates of a common-format (`!<arch>`) archive the
+/// way `lib.exe /Brepro` does, returning whether anything changed.
+///
+/// MSVC's `lib.exe` stamps the wall clock into each header and reads no
+/// environment variable that would stop it. The `cc` crate passes it no
+/// `/Brepro`, and passing one through `ARFLAGS` makes `cc` hand it absolute
+/// member names instead, which is worse. A date of `0` is already
+/// deterministic and is left alone. Anything that does not parse as an archive
+/// leaves the bytes untouched.
+pub(crate) fn normalize_member_dates(bytes: &mut [u8]) -> bool {
+    const MAGIC: &[u8] = b"!<arch>\n";
+    const HEADER: usize = 60;
+    if !bytes.starts_with(MAGIC) {
+        return false;
+    }
+    let mut dates = Vec::new();
+    let mut offset = MAGIC.len();
+    while offset < bytes.len() {
+        let Some(header) = bytes.get(offset..offset + HEADER) else {
+            return false;
+        };
+        if &header[58..60] != b"`\n" {
+            return false;
+        }
+        let Some(size) = std::str::from_utf8(&header[48..58])
+            .ok()
+            .and_then(|text| text.trim_end().parse::<usize>().ok())
+        else {
+            return false;
+        };
+        let date = &header[16..28];
+        let digits = date.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 || date[digits..].iter().any(|byte| *byte != b' ') {
+            if date != REPRODUCIBLE_DATE {
+                return false;
+            }
+        } else if date[..digits].iter().any(|byte| *byte != b'0') {
+            dates.push(offset + 16);
+        }
+        let Some(next) = (offset + HEADER).checked_add(size) else {
+            return false;
+        };
+        offset = next + next % 2;
+    }
+    for date in &dates {
+        bytes[*date..*date + 12].copy_from_slice(REPRODUCIBLE_DATE);
+    }
+    !dates.is_empty()
+}
+
 /// Whether mbx should set `ZERO_AR_DATE` for a build script.
 ///
 /// `profile` is Cargo's `PROFILE` for the build script, and `already_set` is
@@ -239,6 +292,52 @@ fn probe_inner() -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_dates_are_rewritten_as_lib_brepro_writes_them() {
+        fn header(name: &str, date: &str, size: usize) -> Vec<u8> {
+            format!(
+                "{name:<16}{date:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+                "", "", "100666"
+            )
+            .into_bytes()
+        }
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(header("/", "1797651636", 4));
+        archive.extend(b"abcd");
+        archive.extend(header("det.o/", "1797651584", 3));
+        archive.extend(b"xyz\n");
+        let mut expected = archive.clone();
+        assert!(normalize_member_dates(&mut archive));
+        for date in [8 + 16, 8 + 60 + 4 + 16] {
+            expected[date..date + 12].copy_from_slice(REPRODUCIBLE_DATE);
+        }
+        assert_eq!(archive, expected);
+        // Already reproducible: nothing to do, and the bytes are kept.
+        assert!(!normalize_member_dates(&mut archive));
+        assert_eq!(archive, expected);
+    }
+
+    #[test]
+    fn zero_dates_and_non_archives_are_left_alone() {
+        let mut zero = b"!<arch>\n".to_vec();
+        zero.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "a.o/", "0", "0", "0", "644", 0
+            )
+            .into_bytes(),
+        );
+        let before = zero.clone();
+        assert!(!normalize_member_dates(&mut zero));
+        assert_eq!(zero, before);
+        let mut truncated = b"!<arch>\n/               1797651636".to_vec();
+        let before = truncated.clone();
+        assert!(!normalize_member_dates(&mut truncated));
+        assert_eq!(truncated, before);
+        let mut object = b"\x64\x86 not an archive".to_vec();
+        assert!(!normalize_member_dates(&mut object));
+    }
 
     #[test]
     fn missing_archive_tool_uses_the_fallback() {
