@@ -1465,3 +1465,20 @@ fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
         );
     }
 }
+
+/// A `ZERO_AR_DATE` in Cargo's `[env]` table reaches build scripts just as
+/// one in the environment does, so seeding has to know about it.
+#[test]
+fn zero_ar_date_in_cargo_env_is_seen() {
+    let directory = tempfile::tempdir().unwrap();
+    assert_eq!(configured_zero_ar_date(directory.path()), Some(false));
+    std::fs::create_dir(directory.path().join(".cargo")).unwrap();
+    std::fs::write(
+        directory.path().join(".cargo/config.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(configured_zero_ar_date(directory.path()), Some(true));
+    std::fs::write(directory.path().join(".cargo/config.toml"), "[env\n").unwrap();
+    assert_eq!(configured_zero_ar_date(directory.path()), None);
+}

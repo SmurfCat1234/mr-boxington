@@ -156,7 +156,7 @@ pub(crate) fn seed(
     profiles: &[PathBuf],
     packages: &BTreeSet<String>,
     donors: &[Donor],
-    archives: crate::ar::ArDeterminism,
+    archives: ArchivePolicy,
 ) -> SeedOutcome {
     let mut outcome = SeedOutcome::default();
     let Some(host) = profiles.first() else {
@@ -327,7 +327,7 @@ fn seed_profile(
     source: &Path,
     destination: &Path,
     packages: &BTreeSet<String>,
-    archives: crate::ar::ArDeterminism,
+    archives: ArchivePolicy,
 ) -> std::io::Result<Copied> {
     let Some(_source_lock) = try_lock(&source.join(".cargo-lock"))? else {
         return Ok(Copied::Busy);
@@ -435,62 +435,87 @@ fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
 }
 
 /// Which dates the archives of a build-script run in `unit` carry, as its
-/// latest run recorded them: `None` when nothing was recorded.
+/// latest run recorded them: `None` when nothing was recorded, or when the
+/// archives no longer bear the record out.
 ///
-/// mbx writes the record once the script and the rewrite are done, so it is
-/// at least as new as every file in `OUT_DIR`. A file newer than it was
-/// written by a later run: one whose record could not be cleared, or one
-/// that did not go through mbx at all. Only mbx's own files are consulted,
-/// not where a given Cargo keeps its run stamps.
+/// A record can outlive its run: a later run may not have gone through mbx,
+/// or may not have been able to clear it. Such a run leaves the archives
+/// `lib.exe` wrote, so a record of rewritten dates is checked against the
+/// archives themselves, whatever their modification times say. A record of
+/// untouched dates needs no check: any later run leaves them untouched too,
+/// unless it went through mbx, which records its own result.
 #[cfg(windows)]
 fn recorded_archive_dates(unit: &Path) -> Option<bool> {
-    let record = unit.join(crate::build_script::ARCHIVE_DATES_STAMP);
-    let recorded_at = std::fs::metadata(&record)
-        .and_then(|metadata| metadata.modified())
-        .ok()?;
-    if newest_file(&unit.join("out"))
-        .ok()?
-        .is_some_and(|newest| newest > recorded_at)
-    {
-        return None;
-    }
-    let recorded = std::fs::read_to_string(record).ok()?;
+    let recorded =
+        std::fs::read_to_string(unit.join(crate::build_script::ARCHIVE_DATES_STAMP)).ok()?;
     match recorded.as_str() {
-        crate::build_script::ARCHIVES_REWRITTEN => Some(true),
+        crate::build_script::ARCHIVES_REWRITTEN => {
+            archives_have_reproducible_dates(&unit.join("out")).then_some(true)
+        }
         crate::build_script::ARCHIVES_UNTOUCHED => Some(false),
         _ => None,
     }
 }
 
-/// When the most recently modified file below `directory` was modified.
+/// Whether every archive below `directory` already has the dates
+/// `lib.exe /Brepro` writes. Only member headers are read. Anything that
+/// cannot be read counts against it.
 #[cfg(windows)]
-fn newest_file(directory: &Path) -> std::io::Result<Option<std::time::SystemTime>> {
-    let mut newest = None;
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let modified = if file_type.is_dir() {
-            newest_file(&entry.path())?
-        } else {
-            Some(entry.metadata()?.modified()?)
+fn archives_have_reproducible_dates(directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
         };
-        newest = newest.max(modified);
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        let path = entry.path();
+        let reproducible = if file_type.is_dir() {
+            archives_have_reproducible_dates(&path)
+        } else {
+            std::fs::File::open(&path)
+                .and_then(|mut file| {
+                    let length = file.metadata()?.len();
+                    crate::ar::member_dates_to_rewrite(&mut file, length)
+                })
+                .is_ok_and(|dates| dates.is_none_or(|dates| dates.is_empty()))
+        };
+        if !reproducible {
+            return false;
+        }
     }
-    Ok(newest)
+    true
+}
+
+/// What decides the archive dates of the build scripts a build runs: mbx's
+/// `ar_determinism` setting, and whether the scripts will find `ZERO_AR_DATE`
+/// already set, which leaves their archives as they are. That is set if
+/// mbx's own environment has it or Cargo's `[env]` table does; `None` when
+/// Cargo's configuration could not be read, so it is not known.
+#[derive(Clone, Copy, Debug)]
+// Read only on Windows, where archive dates are rewritten.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct ArchivePolicy {
+    pub(crate) mode: crate::ar::ArDeterminism,
+    pub(crate) zero_ar_date: Option<bool>,
 }
 
 /// Whether build scripts in `profile` will have their archive dates
 /// rewritten, as the shim decides it from Cargo's `PROFILE`. `None` when the
-/// profile's directory does not say which `PROFILE` Cargo passes.
+/// profile's directory does not say which `PROFILE` Cargo passes, or when it
+/// is not known whether the scripts find `ZERO_AR_DATE` set.
 #[cfg(windows)]
-fn receiving_archive_dates(mode: crate::ar::ArDeterminism, profile: &Path) -> Option<bool> {
-    let already_set = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
+fn receiving_archive_dates(policy: ArchivePolicy, profile: &Path) -> Option<bool> {
+    let already_set = policy.zero_ar_date?;
     match profile.file_name().and_then(|name| name.to_str()) {
         Some(name @ ("debug" | "release")) => {
-            Some(crate::ar::normalizes(mode, Some(name), already_set))
+            Some(crate::ar::normalizes(policy.mode, Some(name), already_set))
         }
-        _ if already_set || mode != crate::ar::ArDeterminism::Auto => {
-            Some(crate::ar::normalizes(mode, None, already_set))
+        _ if already_set || policy.mode != crate::ar::ArDeterminism::Auto => {
+            Some(crate::ar::normalizes(policy.mode, None, already_set))
         }
         _ => None,
     }

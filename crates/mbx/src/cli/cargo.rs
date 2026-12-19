@@ -538,6 +538,7 @@ fn cargo_with_settings_bypass_log_and_roots(
             seed_target_view(
                 config,
                 &cargo,
+                &invocation_dir(&working_dir, &expanded),
                 &roots.workspace_root,
                 &view,
                 lane,
@@ -1209,9 +1210,11 @@ pub(super) fn place_target_view(
 /// compiler's probe answers. `lane` is where those profiles sit below the
 /// managed target: nowhere for a build, or the check lane's or the editor's
 /// directory.
+#[allow(clippy::too_many_arguments)]
 fn seed_target_view(
     config: &Config,
     cargo: &std::ffi::OsStr,
+    invocation: &Path,
     workspace_root: &Path,
     view: &Path,
     lane: &Path,
@@ -1236,7 +1239,10 @@ fn seed_target_view(
         arguments,
         &profiles,
         &donors,
-        crate::ar::ArDeterminism::parse(&config.ar_determinism),
+        crate::target_seed::ArchivePolicy {
+            mode: crate::ar::ArDeterminism::parse(&config.ar_determinism),
+            zero_ar_date: zero_ar_date_set(invocation),
+        },
     );
     // Any checkout's record will do if the same compiler built it, and the one
     // whose units fit this checkout is the likeliest to be that. This comes
@@ -1244,6 +1250,23 @@ fn seed_target_view(
     // on the first build in it.
     donors.sort_by_key(|donor| Some(&donor.workspace_root) != unit_donor.as_ref());
     crate::target_seed::seed_compiler_record(view, lane, &donors);
+}
+
+/// Whether the build scripts Cargo runs from `invocation` will find
+/// `ZERO_AR_DATE` set: in mbx's own environment, which Cargo passes on, or in
+/// Cargo's `[env]` table. `None` when Cargo's configuration cannot be read.
+fn zero_ar_date_set(invocation: &Path) -> Option<bool> {
+    if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
+        return Some(true);
+    }
+    configured_zero_ar_date(invocation)
+}
+
+/// Whether Cargo's configuration for `invocation` sets `ZERO_AR_DATE` in its
+/// `[env]` table, forced or not: either way the script finds it set.
+pub(super) fn configured_zero_ar_date(invocation: &Path) -> Option<bool> {
+    let config = cargo_config2::Config::load_with_cwd(invocation).ok()?;
+    Some(config.env.contains_key(crate::ar::ZERO_AR_DATE))
 }
 
 /// Copy registry build units from the first of `donors` that has them, and
@@ -1257,7 +1280,7 @@ fn seed_units(
     arguments: &[String],
     profiles: &[PathBuf],
     donors: &[crate::target_seed::Donor],
-    archives: crate::ar::ArDeterminism,
+    archives: crate::target_seed::ArchivePolicy,
 ) -> Option<PathBuf> {
     let lockfile = std::fs::read_to_string(workspace_root.join("Cargo.lock")).ok()?;
     let packages = crate::target_seed::registry_packages(&lockfile);

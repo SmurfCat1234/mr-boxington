@@ -391,7 +391,9 @@ member dates of the archives a build script leaves in `OUT_DIR` once the script
 succeeds, to the `-1` that `lib.exe /Brepro` writes, under the same
 `ar_determinism` setting. Dates that are already `0` are left alone. Target
 seeding copies a build script's finished run into another checkout only when
-that checkout's setting would have produced the same dates. Elsewhere it tries `ar` and `ranlib` on
+that checkout's setting, and any `ZERO_AR_DATE` in its environment or in
+Cargo's `[env]` table, would have produced the same dates, and a run recorded
+as rewritten is copied only if its archives still carry those dates. Elsewhere it tries `ar` and `ranlib` on
 `PATH`, falling back independently to `llvm-ar` and `llvm-ranlib` when the
 corresponding unprefixed command is missing. A command that runs but fails is
 reported rather than replaced by a fallback. This probes the host tools, not

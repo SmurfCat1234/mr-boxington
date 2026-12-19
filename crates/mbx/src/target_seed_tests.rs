@@ -14,7 +14,7 @@ fn seed(
         profiles,
         packages,
         donors,
-        crate::ar::ArDeterminism::default(),
+        unset_zero_ar_date(crate::ar::ArDeterminism::default()),
     )
 }
 
@@ -822,7 +822,7 @@ fn a_lane_is_seeded_from_the_same_lane_in_the_donor() {
         &[PathBuf::from("debug")],
         &registry(),
         &[donor(from.path())],
-        crate::ar::ArDeterminism::default(),
+        unset_zero_ar_date(crate::ar::ArDeterminism::default()),
     );
 
     assert_eq!(outcome.units, 1);
@@ -1526,8 +1526,9 @@ fn seeding_pins_the_donor_binary_under_each_donor_identity() {
 /// Cargo takes a copied build-script run as fresh, so on Windows one is
 /// copied only when its run recorded the archive dates this build's policy
 /// makes: rewritten for `debug` by default, as `lib.exe` left them under
-/// `off`. A run that recorded nothing (it failed, or its rewrite did) is
-/// never copied.
+/// `off` or when the scripts find `ZERO_AR_DATE` set. A run that recorded
+/// nothing (it failed, or its rewrite did), one whose archives do not bear
+/// its record out, and any run when the policy is not known, is never copied.
 #[cfg(windows)]
 #[test]
 fn a_build_script_run_is_copied_only_under_its_archive_policy() {
@@ -1538,32 +1539,45 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
     let profile = from.path().join("debug");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
-    for (hash, recorded) in [
-        ("1111111111111111", Some(ARCHIVES_REWRITTEN)),
-        ("2222222222222222", Some(ARCHIVES_UNTOUCHED)),
-        ("4444444444444444", None),
-        ("5555555555555555", Some(ARCHIVES_REWRITTEN)),
+    for (hash, recorded, date) in [
+        ("1111111111111111", Some(ARCHIVES_REWRITTEN), "-1"),
+        ("2222222222222222", Some(ARCHIVES_UNTOUCHED), "1797651636"),
+        ("4444444444444444", None, "-1"),
+        // Rewritten once, then run again outside mbx, which put back the
+        // dates `lib.exe` writes and kept the record and the old times.
+        ("5555555555555555", Some(ARCHIVES_REWRITTEN), "1797651636"),
     ] {
         let run = unit(&profile, "serde", hash);
         std::fs::create_dir_all(run.join("run")).unwrap();
+        std::fs::create_dir_all(run.join("out/lib")).unwrap();
+        std::fs::write(run.join("out/lib/x.lib"), archive(date)).unwrap();
         if let Some(recorded) = recorded {
             std::fs::write(run.join(ARCHIVE_DATES_STAMP), recorded).unwrap();
         }
     }
-    // A record from an earlier run: the script ran again after it, without
-    // mbx or with a record that could not be cleared, and wrote `OUT_DIR`.
-    let stale = profile.join("build/serde/5555555555555555");
-    std::fs::File::options()
-        .write(true)
-        .open(stale.join("out/x.d"))
-        .unwrap()
-        .set_modified(SystemTime::now() + Duration::from_secs(60))
-        .unwrap();
     unit(&profile, "serde", "3333333333333333");
 
-    for (mode, copied, skipped) in [
-        (ArDeterminism::Auto, "1111111111111111", "2222222222222222"),
-        (ArDeterminism::Off, "2222222222222222", "1111111111111111"),
+    let rewritten = "1111111111111111";
+    let untouched = "2222222222222222";
+    for (policy, copied) in [
+        (unset_zero_ar_date(ArDeterminism::Auto), vec![rewritten]),
+        (unset_zero_ar_date(ArDeterminism::Off), vec![untouched]),
+        // `ZERO_AR_DATE` set, here or in Cargo's `[env]`: dates untouched.
+        (
+            super::ArchivePolicy {
+                mode: ArDeterminism::Auto,
+                zero_ar_date: Some(true),
+            },
+            vec![untouched],
+        ),
+        // Cargo's configuration could not be read.
+        (
+            super::ArchivePolicy {
+                mode: ArDeterminism::Auto,
+                zero_ar_date: None,
+            },
+            vec![],
+        ),
     ] {
         let to = tempfile::tempdir().unwrap();
         super::seed(
@@ -1572,14 +1586,40 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
             &[PathBuf::from("debug")],
             &registry(),
             &[donor(from.path())],
-            mode,
+            policy,
         );
         let build = to.path().join("debug/build/serde");
-        assert!(build.join(copied).is_dir(), "{mode:?}");
-        assert!(!build.join(skipped).exists(), "{mode:?}");
-        assert!(!build.join("4444444444444444").exists(), "{mode:?}");
-        assert!(!build.join("5555555555555555").exists(), "{mode:?}");
+        for hash in [rewritten, untouched, "4444444444444444", "5555555555555555"] {
+            assert_eq!(
+                build.join(hash).is_dir(),
+                copied.contains(&hash),
+                "{policy:?} {hash}"
+            );
+        }
         // A unit that is not a build-script run is copied either way.
-        assert!(build.join("3333333333333333").is_dir(), "{mode:?}");
+        assert!(build.join("3333333333333333").is_dir(), "{policy:?}");
+    }
+}
+
+/// A one-member archive whose member header carries `date`.
+#[cfg(windows)]
+fn archive(date: &str) -> Vec<u8> {
+    let mut archive = b"!<arch>\n".to_vec();
+    archive.extend(
+        format!(
+            "{:<16}{date:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "a.obj/", "0", "0", "644", 4
+        )
+        .into_bytes(),
+    );
+    archive.extend(b"abcd");
+    archive
+}
+
+/// The archive policy of a build whose scripts do not find `ZERO_AR_DATE`.
+fn unset_zero_ar_date(mode: crate::ar::ArDeterminism) -> super::ArchivePolicy {
+    super::ArchivePolicy {
+        mode,
+        zero_ar_date: Some(false),
     }
 }
