@@ -1807,7 +1807,8 @@ pub(super) struct UnknownRustc;
 /// `--config` that sets it, then `CARGO_BUILD_RUSTC`, then the configuration
 /// files where Cargo runs (`-C` included). `None` when nothing names one.
 /// [`UnknownRustc`] when the last `--config` that could set it is a file,
-/// since a file resolves its paths and includes by rules not modeled here, or
+/// since a file resolves its paths and includes by rules not modeled here,
+/// when a configuration file `include`s others, which are not followed, or
 /// when the configuration cannot be read.
 pub(super) fn configured_rustc(
     working_dir: &Path,
@@ -1859,6 +1860,9 @@ pub(super) fn configured_rustc(
         } else {
             rustc
         }));
+    }
+    if !super::launch::configured_rustc_is_resolvable(&cwd, arguments, environment) {
+        return Err(UnknownRustc);
     }
     super::launch::load_invocation_config(&cwd, arguments, environment)
         .map(|config| config.build.rustc)

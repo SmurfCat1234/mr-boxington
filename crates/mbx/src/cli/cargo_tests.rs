@@ -1434,6 +1434,45 @@ fn the_compiler_cargo_configuration_names_is_the_one_asked_for_its_host() {
         configured_rustc(root, &arguments(&["-C", "elsewhere", "build"]), &none),
         Ok(Some(PathBuf::from("from-elsewhere")))
     );
+    // A configuration file that includes another could select any compiler,
+    // unless CARGO_BUILD_RUSTC or a `--config` value settles it first.
+    std::fs::create_dir_all(root.join("including/.cargo")).unwrap();
+    std::fs::write(
+        root.join("including/.cargo/config.toml"),
+        "include = [\"gnu.toml\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("including/.cargo/gnu.toml"),
+        "[build]\nrustc = \"gnu-rustc\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        configured_rustc(root, &arguments(&["-C", "including", "build"]), &none),
+        Err(UnknownRustc)
+    );
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&["-C", "including", "build"]),
+            &environment
+        ),
+        Ok(Some(PathBuf::from("from-env")))
+    );
+    assert_eq!(
+        configured_rustc(
+            root,
+            &arguments(&[
+                "-C",
+                "including",
+                "--config",
+                "build.rustc='from-cli'",
+                "build"
+            ]),
+            &none
+        ),
+        Ok(Some(PathBuf::from("from-cli")))
+    );
     std::fs::write(root.join("jobs.toml"), "[build]\njobs = 2\n").unwrap();
     assert_eq!(
         configured_rustc(root, &arguments(&["--config=jobs.toml", "build"]), &none),

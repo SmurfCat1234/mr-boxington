@@ -372,6 +372,33 @@ fn config_root(cwd: &Path, arguments: &[String], cargo_home: Option<&Path>) -> P
     cargo_home.map_or_else(|| cwd.to_path_buf(), Path::to_path_buf)
 }
 
+/// Whether [`load_invocation_config`] can name every compiler the
+/// configuration files of this invocation select: not when one of them
+/// `include`s others, which cargo-config2 does not follow, or cannot be read.
+/// `CARGO_BUILD_RUSTC` outranks every file, so with it set the files do not
+/// matter.
+pub(super) fn configured_rustc_is_resolvable(
+    cwd: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> bool {
+    let environment = effective_environment(environment);
+    if environment
+        .get(OsStr::new("CARGO_BUILD_RUSTC"))
+        .is_some_and(|rustc| !rustc.is_empty())
+    {
+        return true;
+    }
+    let cargo_home = cargo_home(cwd, &environment);
+    let root = config_root(cwd, arguments, cargo_home.as_deref());
+    cargo_config2::Walk::with_cargo_home(&root, cargo_home).all(|path| {
+        std::fs::read_to_string(path.as_ref() as &Path)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .is_some_and(|table| !table.contains_key("include"))
+    })
+}
+
 fn config_hierarchy_is_supported(cwd: &Path, cargo_home: Option<PathBuf>) -> bool {
     cargo_config2::Walk::with_cargo_home(cwd, cargo_home)
         .all(|path| config_file_is_supported(path.as_ref(), 0))
