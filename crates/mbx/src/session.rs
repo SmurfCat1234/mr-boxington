@@ -2763,6 +2763,32 @@ pub(crate) fn is_cargo_build_script(crate_name: &str) -> bool {
 /// Whether every `--crate-type` rustc was given is `bin`, as Cargo gives a
 /// build script. A library can share a build script's crate name, but never
 /// its crate type.
+/// Whether a compilation can run no proc macro: it takes no `--extern` at
+/// all and builds only a library (`lib` or `rlib`), so it links nothing.
+/// Any extern counts, since an ordinary rlib can re-export a proc macro. Such
+/// a compilation reads only the files rustc records in dep-info.
+pub(crate) fn runs_no_proc_macro(arguments: &[OsString]) -> bool {
+    let mut types = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(argument) = argument.to_str() else {
+            continue;
+        };
+        if argument == "--extern" || argument.starts_with("--extern=") {
+            return false;
+        }
+        let value = if argument == "--crate-type" {
+            arguments.next().and_then(|value| value.to_str())
+        } else {
+            argument.strip_prefix("--crate-type=")
+        };
+        if let Some(value) = value {
+            types.extend(value.split(','));
+        }
+    }
+    !types.is_empty() && types.iter().all(|kind| matches!(*kind, "lib" | "rlib"))
+}
+
 pub(crate) fn compiles_only_a_binary(arguments: &[OsString]) -> bool {
     let mut types = Vec::new();
     let mut arguments = arguments.iter();

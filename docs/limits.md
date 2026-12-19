@@ -39,6 +39,14 @@ replay even when an earlier mbx version cached a result for it. A hit restores
 the complete `OUT_DIR` tree and replays the script's stdout directives and stderr
 without starting the script.
 
+The package's own Rust compilations are keyed on the same declarations, because
+a proc macro can read a declared file without recording it in dep-info. A
+library compilation that takes no `--extern` can run no proc macro, so its key
+keeps the declared environment values but leaves the declared files' contents
+to rustc's dep-info. A file that only steers reruns, such as the
+`.git/logs/HEAD` a version script watches, then no longer keeps two clones of
+the same commit from sharing the library and the crates built on it.
+
 The action key also records which of the absolute `rustc-link-search`
 directories that the script printed outside `OUT_DIR` exist. A script can
 download a library into a user cache such as `~/.cache`, which a fresh CI

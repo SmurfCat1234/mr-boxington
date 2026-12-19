@@ -220,6 +220,40 @@ fn only_a_binary_crate_type_is_a_possible_build_script() {
     assert!(!compiles_only_a_binary(&arguments(&["src/main.rs"])));
 }
 
+#[test]
+fn only_a_library_without_externs_runs_no_proc_macro() {
+    let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(runs_no_proc_macro(&arguments(&["--crate-type", "lib"])));
+    assert!(runs_no_proc_macro(&arguments(&["--crate-type=rlib"])));
+    // Any extern can carry a proc macro, even through an ordinary rlib.
+    assert!(!runs_no_proc_macro(&arguments(&[
+        "--crate-type",
+        "lib",
+        "--extern",
+        "serde=libserde.rlib"
+    ])));
+    assert!(!runs_no_proc_macro(&arguments(&[
+        "--crate-type=lib",
+        "--extern=derive=derive.dll"
+    ])));
+    // A linked output can read files through its link arguments.
+    for kind in [
+        "bin",
+        "proc-macro",
+        "dylib",
+        "cdylib",
+        "staticlib",
+        "lib,cdylib",
+    ] {
+        assert!(
+            !runs_no_proc_macro(&arguments(&["--crate-type", kind])),
+            "{kind}"
+        );
+    }
+    // No crate type (a test harness, rustc's default) is a binary.
+    assert!(!runs_no_proc_macro(&arguments(&["src/lib.rs", "--test"])));
+}
+
 #[cfg(windows)]
 #[test]
 fn a_build_script_invoked_without_its_exe_extension_finds_the_preserved_copy() {
