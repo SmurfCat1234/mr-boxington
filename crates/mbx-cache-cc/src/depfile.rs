@@ -569,19 +569,17 @@ fn minimal_manifest_directories(directories: BTreeSet<PathBuf>) -> Vec<PathBuf> 
             (directory, normalized)
         })
         .collect::<Vec<_>>();
+    // Ordered by folded spelling, so a directory and a differently cased
+    // spelling of its parent meet in the same order on publication and on
+    // replay, whichever of them cl.exe reported in lower case.
     directories.sort_by(|(left, left_normalized), (right, right_normalized)| {
-        left_normalized
-            .as_deref()
-            .unwrap_or(left)
+        let left_key = left_normalized.as_deref().unwrap_or(left);
+        let right_key = right_normalized.as_deref().unwrap_or(right);
+        left_key
             .components()
             .count()
-            .cmp(
-                &right_normalized
-                    .as_deref()
-                    .unwrap_or(right)
-                    .components()
-                    .count(),
-            )
+            .cmp(&right_key.components().count())
+            .then_with(|| folded_spelling(left_key).cmp(&folded_spelling(right_key)))
             .then_with(|| left_normalized.cmp(right_normalized))
             .then_with(|| left.cmp(right))
     });
@@ -622,15 +620,61 @@ fn manifest_directory_identity(directory: &Path) -> Option<PathBuf> {
             component => normalized.push(component.as_os_str()),
         }
     }
-    // Windows paths are case-insensitive, and cl.exe reports the headers it
-    // read in lower case while `/I` keeps the caller's spelling. Comparing
-    // as spelled would keep a covered directory on publication and drop it
-    // when the prediction is replayed, so the two keys would never agree.
-    #[cfg(windows)]
-    if let Some(lower) = normalized.to_str().map(str::to_lowercase) {
-        normalized = PathBuf::from(lower);
-    }
     Some(normalized)
+}
+
+/// The spelling directories are ordered by. On Windows, where cl.exe reports
+/// the headers it read in lower case while `/I` keeps the caller's spelling,
+/// this folds case; whether two such spellings are one directory is left to
+/// [`manifest_covers`], which asks the filesystem.
+fn folded_spelling(path: &Path) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    #[cfg(windows)]
+    if let Some(spelled) = path.to_str() {
+        return std::borrow::Cow::Owned(spelled.to_lowercase().into());
+    }
+    std::borrow::Cow::Borrowed(path.as_os_str())
+}
+
+/// The part of `descendant` below `ancestor`, and the spelling of `ancestor`
+/// that `descendant` uses.
+///
+/// On Windows a prefix that differs only in case is accepted when the
+/// filesystem resolves both spellings to the same directory. A directory with
+/// case sensitivity turned on can hold `Include` and `include` as two trees,
+/// and those stay apart.
+fn relative_below<'a>(ancestor: &Path, descendant: &'a Path) -> Option<(PathBuf, &'a Path)> {
+    if let Ok(relative) = descendant.strip_prefix(ancestor) {
+        return Some((ancestor.to_path_buf(), relative));
+    }
+    case_folded_prefix(ancestor, descendant)
+}
+
+#[cfg(windows)]
+fn case_folded_prefix<'a>(ancestor: &Path, descendant: &'a Path) -> Option<(PathBuf, &'a Path)> {
+    let depth = ancestor.components().count();
+    let mut components = descendant.components();
+    let prefix = components
+        .by_ref()
+        .take(depth)
+        .map(|component| component.as_os_str())
+        .collect::<PathBuf>();
+    if prefix.components().count() != depth || folded_spelling(&prefix) != folded_spelling(ancestor)
+    {
+        return None;
+    }
+    let same = match (
+        std::fs::canonicalize(ancestor),
+        std::fs::canonicalize(&prefix),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    };
+    same.then_some((prefix, components.as_path()))
+}
+
+#[cfg(not(windows))]
+fn case_folded_prefix<'a>(_: &Path, _: &'a Path) -> Option<(PathBuf, &'a Path)> {
+    None
 }
 
 /// Whether walking `ancestor` recursively is guaranteed to visit `descendant`.
@@ -640,13 +684,12 @@ fn manifest_directory_identity(directory: &Path) -> Option<PathBuf> {
 /// the directory it starts at but the recursive walk deliberately does not
 /// follow symlink entries beneath it.
 fn manifest_covers(ancestor: &Path, descendant: &Path) -> bool {
-    let Ok(relative) = descendant.strip_prefix(ancestor) else {
+    let Some((mut current, relative)) = relative_below(ancestor, descendant) else {
         return false;
     };
     if relative.as_os_str().is_empty() {
         return true;
     }
-    let mut current = ancestor.to_path_buf();
     for component in relative.components() {
         current.push(component);
         let Ok(metadata) = std::fs::symlink_metadata(&current) else {

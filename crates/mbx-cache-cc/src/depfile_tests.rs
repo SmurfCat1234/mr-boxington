@@ -137,6 +137,32 @@ fn manifest_directories_cover_differently_cased_descendants_on_windows() {
     assert_eq!(minimal_manifest_directories(directories), [root]);
 }
 
+#[cfg(windows)]
+#[test]
+fn case_sensitive_windows_directories_keep_their_own_manifests() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let enabled = std::process::Command::new("fsutil.exe")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(workspace.path())
+        .arg("enable")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !enabled {
+        eprintln!("skipped: this host cannot make a case-sensitive directory");
+        return;
+    }
+    let upper = workspace.path().join("Include");
+    let lower = workspace.path().join("include");
+    std::fs::create_dir(&upper).expect("upper-case include directory");
+    std::fs::create_dir_all(lower.join("ogg")).expect("lower-case include directory");
+    let nested = lower.join("ogg");
+
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([upper.clone(), nested.clone()])),
+        [upper, nested]
+    );
+}
+
 #[test]
 fn a_parent_path_does_not_cover_a_directory_that_escapes_through_dot_dot() {
     let workspace = tempfile::tempdir().expect("tempdir");
