@@ -318,6 +318,7 @@ async fn cmake_selection_uses_the_final_build_environment() {
         cc: None,
         cxx: None,
         targeted: Vec::new(),
+        found: None,
     });
     let workspace = tempfile::tempdir().unwrap();
     let selected = BTreeMap::from([
@@ -1981,6 +1982,7 @@ fn a_missing_cpp_compiler_still_leaves_c_compilations_cached() {
         )),
         cxx: None,
         targeted: Vec::new(),
+        found: None,
     };
     let mut environment = BTreeMap::new();
     shims.apply_host(&mut environment);
@@ -2012,6 +2014,7 @@ fn both_compilers_present_are_both_redirected() {
             PathBuf::from("/usr/bin/c++"),
         )),
         targeted: Vec::new(),
+        found: None,
     };
     let mut environment = BTreeMap::new();
     shims.apply_host(&mut environment);
@@ -2088,6 +2091,7 @@ fn a_cross_only_image_still_gets_its_named_compiler_wrapped() {
             shim: PathBuf::from("/session/mbx-c-cc_aarch64-unknown-linux-musl"),
             real: PathBuf::from("/usr/bin/aarch64-linux-musl-gcc"),
         }],
+        found: None,
     };
     let mut environment = BTreeMap::new();
     shims.apply_host(&mut environment);
@@ -2136,6 +2140,7 @@ fn naming_a_host_compiler_does_not_cost_the_cross_one_its_shim() {
             shim: PathBuf::from("/session/mbx-c-cc_aarch64-unknown-linux-musl"),
             real: PathBuf::from("/usr/bin/aarch64-linux-musl-gcc"),
         }],
+        found: None,
     };
     let mut environment = BTreeMap::new();
     shims.apply_targeted(&mut environment);
@@ -2220,6 +2225,7 @@ fn a_cross_compiler_is_pinned_under_its_pre_rename_name_too() {
                 real: PathBuf::from("/usr/bin/aarch64-linux-musl-g++"),
             },
         ],
+        found: None,
     };
     let pins = shims.pins();
 
@@ -2886,4 +2892,106 @@ fn a_forwarder_that_cannot_run_hands_out_the_installation_path() {
         native.install(&executable, CC_SHIM_STEM).unwrap(),
         installation.join(CC_SHIM_STEM)
     );
+}
+
+/// A compiler found outside `PATH` hands its shim the directories it needs,
+/// and only when a shim for the host compiler was installed.
+#[test]
+fn a_compiler_found_outside_path_hands_its_shim_its_directories() {
+    let found = shims::FoundCompiler {
+        compiler: PathBuf::from(r"C:\VS\bin\Hostx64\x64\cl.exe"),
+        prepend: BTreeMap::from([("INCLUDE".to_string(), vec![PathBuf::from(r"C:\VS\include")])]),
+    };
+    let mut shims = CcShims {
+        cc: Some((PathBuf::from("/session/mbx-c"), found.compiler.clone())),
+        cxx: None,
+        targeted: Vec::new(),
+        found: Some(found.clone()),
+    };
+    let mut environment = BTreeMap::new();
+    shims.apply_host(&mut environment);
+    let encoded = environment
+        .get(FOUND_COMPILER_ENV)
+        .expect("the shim is told what the found compiler needs");
+    assert_eq!(
+        serde_json::from_str::<shims::FoundCompiler>(encoded).unwrap(),
+        found
+    );
+
+    shims.cc = None;
+    let mut environment = BTreeMap::new();
+    shims.apply_host(&mut environment);
+    assert!(!environment.contains_key(FOUND_COMPILER_ENV));
+}
+
+/// The found directories come first, as the `cc` crate puts them, and what the
+/// variable already held follows rather than being dropped.
+#[test]
+fn found_compiler_directories_go_in_front_of_existing_ones() {
+    let first = PathBuf::from("first");
+    let second = PathBuf::from("second");
+    let found = shims::FoundCompiler {
+        compiler: PathBuf::from("cl.exe"),
+        prepend: BTreeMap::from([
+            ("INCLUDE".to_string(), vec![first.clone(), second.clone()]),
+            ("LIB".to_string(), vec![first.clone()]),
+        ]),
+    };
+    let existing = std::env::join_paths([PathBuf::from("existing")]).unwrap();
+    let values = found.values(|name| match name {
+        "INCLUDE" => Some(existing.clone()),
+        "LIB" => Some(OsString::new()),
+        _ => None,
+    });
+    assert_eq!(
+        values,
+        vec![
+            (
+                "INCLUDE".to_string(),
+                std::env::join_paths([first.clone(), second, PathBuf::from("existing")]).unwrap()
+            ),
+            ("LIB".to_string(), std::env::join_paths([first]).unwrap()),
+        ]
+    );
+}
+
+/// Only an MSVC host is handed `cl.exe`: `HOST_CC` reaches every host compile,
+/// and a GNU toolchain would build its objects with the wrong compiler.
+#[test]
+fn only_an_msvc_host_looks_for_visual_studio() {
+    assert_eq!(
+        shims::msvc_host_arch("x86_64-pc-windows-msvc"),
+        Some("x86_64")
+    );
+    assert_eq!(
+        shims::msvc_host_arch("aarch64-pc-windows-msvc"),
+        Some("aarch64")
+    );
+    assert_eq!(shims::msvc_host_arch("x86_64-pc-windows-gnu"), None);
+    assert_eq!(shims::msvc_host_arch("x86_64-pc-windows-gnullvm"), None);
+    assert_eq!(shims::msvc_host_arch("x86_64-unknown-linux-gnu"), None);
+    assert_eq!(shims::msvc_host_arch("msvc"), None);
+}
+
+/// Outside a developer prompt the compiler is found where the `cc` crate finds
+/// it, with every directory it needs to compile and link.
+#[cfg(windows)]
+#[test]
+fn visual_studio_is_found_where_the_cc_crate_finds_it() {
+    let Some(expected) = find_msvc_tools::find_tool(std::env::consts::ARCH, "cl.exe") else {
+        return;
+    };
+    let found = shims::find_msvc_compiler().expect("the cc crate found cl.exe, so should mbx");
+    assert!(found.compiler.is_file());
+    assert_eq!(
+        found.compiler.file_name(),
+        expected.path().file_name(),
+        "the same tool"
+    );
+    for name in ["INCLUDE", "LIB", "PATH"] {
+        assert!(
+            found.prepend.get(name).is_some_and(|dirs| !dirs.is_empty()),
+            "{name} has directories"
+        );
+    }
 }

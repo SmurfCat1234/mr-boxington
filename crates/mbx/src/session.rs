@@ -97,6 +97,9 @@ pub(crate) const SOCKET_ENV: &str = "MBX_SOCKET";
 pub(crate) const EXEC_SESSION_ENV: &str = "MBX_EXEC_SESSION";
 pub(crate) const REAL_CC_ENV: &str = "MBX_REAL_CC";
 pub(crate) const REAL_CXX_ENV: &str = "MBX_REAL_CXX";
+/// The directories a host compiler found outside `PATH` needs; see
+/// [`shims::FoundCompiler`].
+pub(crate) const FOUND_COMPILER_ENV: &str = "MBX_REAL_CC_ENVIRONMENT";
 pub(crate) const STAGING_ENV: &str = "MBX_STAGING_DIR";
 pub(crate) const BUILD_ENV: &str = "MBX_BUILD";
 pub(crate) const VERIFY_ENV: &str = "MBX_VERIFY";
@@ -1811,6 +1814,7 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    apply_found_compiler_environment(&compiler);
     hide_shim_directories_from_compiler();
     // A shim reached outside a session has no agent to ask, and this is the
     // ordinary way a persisted compiler path is invoked: a build configured
@@ -1867,6 +1871,29 @@ fn clang_cl_arguments(arguments: Vec<OsString>) -> Vec<OsString> {
     std::iter::once(OsString::from("--driver-mode=cl"))
         .chain(arguments)
         .collect()
+}
+
+/// Give a compiler the session found outside `PATH` the directories it needs.
+///
+/// Applied to the shim's own environment, before anything reads it, so the
+/// cache keys the `INCLUDE` the compiler really runs with. Only for the
+/// compiler they were found with: a pin or a build's own choice is left to the
+/// environment it came with.
+fn apply_found_compiler_environment(compiler: &OsStr) {
+    let Some(found) = std::env::var(FOUND_COMPILER_ENV)
+        .ok()
+        .and_then(|encoded| serde_json::from_str::<shims::FoundCompiler>(&encoded).ok())
+    else {
+        return;
+    };
+    if found.compiler.as_os_str() != compiler {
+        return;
+    }
+    for (name, value) in found.values(|name| std::env::var_os(name)) {
+        // SAFETY: the shim is single-threaded at this point; nothing else is
+        // reading or writing the environment.
+        unsafe { std::env::set_var(name, value) };
+    }
 }
 
 /// Drop mbx's shim directories from the `PATH` the real compiler inherits.

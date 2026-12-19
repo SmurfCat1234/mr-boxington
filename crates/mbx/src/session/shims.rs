@@ -1,15 +1,15 @@
 #[cfg(unix)]
 use super::SHIM_STAGING_NONCE;
 use super::{
-    PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM, RUSTDOC_SHIM_STEM, is_same_binary,
-    legacy_cc_shim_name,
+    FOUND_COMPILER_ENV, PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM,
+    RUSTDOC_SHIM_STEM, is_same_binary, legacy_cc_shim_name,
 };
 use eyre::{Context, Result};
 use log::debug;
 use mbx_cache_cc::CcLanguage;
 use mbx_cache_core::CacheDigest;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -21,6 +21,104 @@ pub(super) struct CcShims {
     pub(super) cxx: Option<(PathBuf, PathBuf)>,
     /// Target-specific compilers the build named, each behind its own shim.
     pub(super) targeted: Vec<TargetedCompiler>,
+    /// What the host compiler needs from the environment when it was found
+    /// outside `PATH`, for the shim to apply before running it.
+    pub(super) found: Option<FoundCompiler>,
+}
+
+/// Search-path variables MSVC's `cl.exe` reads, which a developer prompt sets
+/// and an ordinary terminal does not.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MSVC_SEARCH_PATHS: [&str; 3] = ["INCLUDE", "LIB", "PATH"];
+
+/// A host compiler found where the `cc` crate looks for it rather than on
+/// `PATH`, with the directories it cannot run without.
+///
+/// The `cc` crate runs MSVC's `cl.exe` from an ordinary terminal by locating
+/// the newest Visual Studio toolset itself and handing the compiler `INCLUDE`,
+/// `LIB` and `PATH` of its own. It does neither for a compiler named in
+/// `HOST_CC`, so the shim standing in for that compiler has to: without them
+/// `cl.exe` finds no standard header.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FoundCompiler {
+    /// The compiler these directories belong to.
+    pub(crate) compiler: PathBuf,
+    /// Directories to put in front of each variable, in search order.
+    pub(crate) prepend: BTreeMap<String, Vec<PathBuf>>,
+}
+
+impl FoundCompiler {
+    /// Each variable's value for this compiler: its directories, followed by
+    /// whatever the variable already held, as the `cc` crate composes them.
+    pub(crate) fn values(
+        &self,
+        current: impl Fn(&str) -> Option<OsString>,
+    ) -> Vec<(String, OsString)> {
+        self.prepend
+            .iter()
+            .filter_map(|(name, directories)| {
+                let existing = current(name).filter(|value| !value.is_empty());
+                let existing = existing
+                    .as_deref()
+                    .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let joined = std::env::join_paths(directories.iter().cloned().chain(existing));
+                joined.ok().map(|value| (name.clone(), value))
+            })
+            .collect()
+    }
+}
+
+/// The architecture to ask for an MSVC toolset for, when `host` is an MSVC
+/// target.
+///
+/// Only an MSVC host qualifies: `HOST_CC` reaches only compiles for the host,
+/// and a `windows-gnu` toolchain that was handed `cl.exe` there would compile
+/// its objects with the wrong compiler.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn msvc_host_arch(host: &str) -> Option<&str> {
+    let (arch, rest) = host.split_once('-')?;
+    rest.ends_with("-msvc").then_some(arch)
+}
+
+/// Find `cl.exe` for the host the way the `cc` crate does when it is not on
+/// `PATH`: from the newest Visual Studio installation that has one.
+#[cfg(windows)]
+pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
+    /// The environment, minus the variables whose directories are asked for:
+    /// the lookup appends their current value, which the shim reads itself
+    /// when it runs.
+    struct WithoutSearchPaths;
+    impl find_msvc_tools::EnvGetter for WithoutSearchPaths {
+        fn get_env(&self, name: &'static str) -> Option<find_msvc_tools::Env> {
+            if MSVC_SEARCH_PATHS.contains(&name) {
+                return None;
+            }
+            std::env::var_os(name).map(find_msvc_tools::Env::Owned)
+        }
+    }
+    let host = crate::managed_linker::host_target(&[])?;
+    let arch = msvc_host_arch(&host)?;
+    let tool = find_msvc_tools::find_tool_with_env(arch, "cl.exe", &WithoutSearchPaths)?;
+    let prepend = tool
+        .env()
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?;
+            MSVC_SEARCH_PATHS
+                .contains(&name)
+                .then(|| (name.to_owned(), std::env::split_paths(value).collect()))
+        })
+        .collect();
+    Some(FoundCompiler {
+        compiler: tool.path().to_path_buf(),
+        prepend,
+    })
+}
+
+#[cfg(not(windows))]
+pub(super) fn find_msvc_compiler() -> Option<FoundCompiler> {
+    None
 }
 
 /// A compiler a cross build asked for by name, and the shim standing in for it.
@@ -49,6 +147,12 @@ impl CcShims {
                 environment.insert(host.into(), shim.to_string_lossy().into_owned());
                 environment.insert(real.into(), compiler.to_string_lossy().into_owned());
             }
+        }
+        if (self.cc.is_some() || self.cxx.is_some())
+            && let Some(found) = &self.found
+            && let Ok(encoded) = serde_json::to_string(found)
+        {
+            environment.insert(FOUND_COMPILER_ENV.into(), encoded);
         }
     }
 
@@ -355,9 +459,25 @@ pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> 
     // `MBX_REAL_CC` and `MBX_REAL_CXX`, the compiler the installed shim runs.
     // Another installation's shim recorded there is a shim standing in for a
     // shim, which recurses until the machine runs out of processes.
-    let real_cc = resolve_on_path_excluding(CcLanguage::C.default_driver(), &executable, shims_dir);
-    let real_cxx =
+    let mut real_cc =
+        resolve_on_path_excluding(CcLanguage::C.default_driver(), &executable, shims_dir);
+    let mut real_cxx =
         resolve_on_path_excluding(CcLanguage::Cxx.default_driver(), &executable, shims_dir);
+    // Outside a developer prompt MSVC is not on `PATH`, yet the `cc` crate
+    // still finds it. Find the same one, or build scripts would compile with
+    // it uncached.
+    let mut found = None;
+    if cfg!(windows) && real_cc.is_none() && real_cxx.is_none() {
+        found = find_msvc_compiler();
+        if let Some(found) = &found {
+            debug!(
+                "cl.exe is not on PATH; using {} from Visual Studio",
+                found.compiler.display()
+            );
+            real_cc = Some(found.compiler.clone());
+            real_cxx = Some(found.compiler.clone());
+        }
+    }
     // Wrapped first, because a cross image is entitled to ship the driver it
     // cross-compiles with and no host `cc` at all. Deciding there is nothing to
     // do before looking would leave exactly that build uncached.
@@ -371,6 +491,7 @@ pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> 
         cc: None,
         cxx: None,
         targeted,
+        found,
     };
     if let Some(real) = real_cc {
         installed.cc = Some((shim(CcLanguage::C)?, real));

@@ -632,7 +632,7 @@ fn rustc_command(cargo_arguments: &[String]) -> Command {
     command
 }
 
-fn host_target(cargo_arguments: &[String]) -> Option<String> {
+pub(crate) fn host_target(cargo_arguments: &[String]) -> Option<String> {
     let output = rustc_command(cargo_arguments).arg("-vV").output().ok()?;
     String::from_utf8(output.stdout)
         .ok()?

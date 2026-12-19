@@ -66,6 +66,7 @@ tempfile = "3"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+find-msvc-tools = "0.1.16"
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
