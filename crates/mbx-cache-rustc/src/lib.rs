@@ -2230,11 +2230,13 @@ impl<'a> Parser<'a> {
         // `embed-resource`) hands the linker the `.res` (or `.lib`) it wrote
         // to its `OUT_DIR` by absolute path. The path is parsed rather than
         // keyed as text, so the file can become an input once the link it
-        // reaches is known.
+        // reaches is known. Only the name is checked here: the file is not
+        // opened until a link that reads it is known, because an rlib never
+        // reads it at all.
         if cfg!(target_env = "msvc")
             && name == "link-arg"
             && let Some(path) = value.strip_prefix("link-arg=")
-            && names_compiled_resource(path)
+            && names_a_resource_file(path)
         {
             self.parsed.push(Argument::LinkInput {
                 option: value.to_owned(),
@@ -2347,9 +2349,10 @@ impl<'a> Parser<'a> {
 
     /// Name every file a modeled `-C link-arg` hands the linker as a required
     /// input, so it is keyed by content like an `--extern` artifact or a
-    /// bundled static library. A link that cannot model them has already
-    /// bypassed; an output that links nothing keeps the options as the text
-    /// they were written as.
+    /// bundled static library. A link that cannot model them, or whose file
+    /// is not a compiled resource, has already bypassed in
+    /// [`Self::first_link_argument`]; an output that links nothing keeps the
+    /// options as the text they were written as.
     fn require_link_inputs(&mut self, link_output: LinkOutput) {
         let modeled = self.link_inputs_are_modeled(link_output);
         for argument in &mut self.parsed {
@@ -2654,8 +2657,12 @@ impl Parser<'_> {
         self.parsed.iter().find_map(|argument| {
             let value = match argument {
                 Argument::Plain(value) => value,
-                Argument::LinkInput { option, .. } => {
-                    return (!self.link_inputs_are_modeled(link_output)).then_some(option.as_str());
+                // Read only for a link that models the file, so nothing else
+                // opens it.
+                Argument::LinkInput { option, path } => {
+                    return (!(self.link_inputs_are_modeled(link_output)
+                        && is_compiled_resource(path)))
+                    .then_some(option.as_str());
                 }
                 _ => return None,
             };
@@ -3067,30 +3074,33 @@ const COMPILED_RESOURCE_HEADER: [u8; 32] = [
     0, 0, 0, 0, 0,
 ];
 
-/// Whether a `-C link-arg` value is the absolute path of a compiled Windows
-/// resource: a `.res` file, or the `.lib` name `embed-resource` gives one,
-/// whose content starts with [`COMPILED_RESOURCE_HEADER`].
+/// Whether a `-C link-arg` value can name a compiled Windows resource: the
+/// absolute path of a `.res` file, or of the `.lib` name `embed-resource`
+/// gives one. Whether it really is one is [`is_compiled_resource`]'s to say.
 ///
-/// A resource holds only data the linker copies into `.rsrc`, so its content
-/// is the whole input. An object or an archive is not accepted: either can
-/// carry `/DEFAULTLIB:` directives that pull in libraries the key never sees.
 /// An option starts with `/` or `-`, which no absolute Windows path does, and
 /// a relative path would resolve against a directory the key does not
-/// describe. A file that cannot be read is not a resource here, so its
-/// option keeps bypassing.
-fn names_compiled_resource(value: &str) -> bool {
+/// describe.
+fn names_a_resource_file(value: &str) -> bool {
     let path = Path::new(value);
-    if !path.is_absolute()
-        || value.contains('"')
-        || !path
+    path.is_absolute()
+        && !value.contains('"')
+        && path
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("res") || extension.eq_ignore_ascii_case("lib")
             })
-    {
-        return false;
-    }
+}
+
+/// Whether the file starts with [`COMPILED_RESOURCE_HEADER`].
+///
+/// A resource holds only data the linker copies into `.rsrc`, so its content
+/// is the whole input. An object or an archive is not accepted: either can
+/// carry `/DEFAULTLIB:` directives that pull in libraries the key never sees.
+/// A file that cannot be read is not a resource here, so its option keeps
+/// bypassing.
+fn is_compiled_resource(path: &Path) -> bool {
     let mut header = [0; COMPILED_RESOURCE_HEADER.len()];
     std::fs::File::open(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
