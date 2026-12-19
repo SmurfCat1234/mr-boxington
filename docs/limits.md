@@ -448,7 +448,11 @@ records the same placeholder the key does and two target directories produce
 the same bytes. For MSVC the equivalent is `/pathmap`, which `cl.exe` honors
 only together with `/experimental:deterministic`, so mbx passes both. Unlike
 `-fdebug-prefix-map`, `/pathmap` also rewrites `__FILE__` in files under
-`OUT_DIR`. Deterministic mode warns (C5048) about `__DATE__` and `__TIME__`;
+`OUT_DIR`. With [`share_workspace_root`](/configuration#share-workspace-root)
+on, the workspace root is mapped the same way, after `OUT_DIR`, so a build
+script compiling the checkout's own sources gives the same object in every
+checkout; GCC and Clang still record those sources' paths in `__FILE__`.
+Deterministic mode warns (C5048) about `__DATE__` and `__TIME__`;
 mbx turns that warning off so `/WX` builds still compile, and a compilation
 that uses either macro, in a source file or in a `-D`/`/D` definition, is not
 cached. Neither is one whose definition pastes tokens (`##`), which could
