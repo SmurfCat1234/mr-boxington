@@ -616,31 +616,38 @@ fn rewrites_archive_dates() -> bool {
 }
 
 /// Rewrite one file's archive member dates, if it is an archive. Only the
-/// signature of any other file is read, and a rewritten archive replaces the
-/// original by rename, so a failed write leaves the script's own output.
+/// member headers are read, so memory does not follow the archive's size.
+/// The file may share its bytes with the store, so it is never written in
+/// place: a copy is streamed next to it, its dates are patched there, and
+/// the copy replaces the original by rename, so a failed write leaves the
+/// script's own output.
 fn normalize_archive_dates(path: &Path) -> std::io::Result<()> {
-    use std::io::Read as _;
+    use std::io::{Seek as _, SeekFrom, Write as _};
 
-    let mut signature = [0_u8; crate::ar::ARCHIVE_MAGIC.len()];
     let mut file = std::fs::File::open(path)?;
-    match file.read_exact(&mut signature) {
-        // Shorter than the signature: not an archive.
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-        Err(error) => return Err(error),
-        Ok(()) if signature != crate::ar::ARCHIVE_MAGIC => return Ok(()),
-        Ok(()) => {}
-    }
-    let mut bytes = signature.to_vec();
-    file.read_to_end(&mut bytes)?;
-    drop(file);
-    if !crate::ar::normalize_member_dates(&mut bytes) {
+    let length = file.metadata()?.len();
+    let Some(dates) = crate::ar::member_dates_to_rewrite(&mut file, length)? else {
+        return Ok(());
+    };
+    if dates.is_empty() {
         return Ok(());
     }
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("archive has no parent directory"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    std::io::Write::write_all(&mut temporary, &bytes)?;
+    file.seek(SeekFrom::Start(0))?;
+    let copied = std::io::copy(&mut file, temporary.as_file_mut())?;
+    drop(file);
+    if copied != length {
+        return Err(std::io::Error::other("archive changed while it was copied"));
+    }
+    for date in dates {
+        temporary.as_file_mut().seek(SeekFrom::Start(date))?;
+        temporary
+            .as_file_mut()
+            .write_all(crate::ar::REPRODUCIBLE_DATE)?;
+    }
     temporary.as_file().sync_all()?;
     temporary
         .persist(path)
@@ -2804,6 +2811,45 @@ mod tests {
     /// A file that is too short to hold the signature is not an archive, but
     /// one that cannot be read is an error, so the run is not published under
     /// a key that says its archives were rewritten.
+    /// The file is rewritten as the in-memory rewrite would, by a copy that
+    /// replaces it: another link to the original keeps the original bytes.
+    #[test]
+    fn an_archive_file_gets_the_dates_lib_brepro_writes_without_touching_its_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut archive = b"!<arch>\n".to_vec();
+        for (name, body) in [("a.o/", &b"abcd"[..]), ("b.o/", &b"xyz"[..])] {
+            archive.extend(
+                format!(
+                    "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    "1797651636",
+                    "0",
+                    "0",
+                    "644",
+                    body.len()
+                )
+                .into_bytes(),
+            );
+            archive.extend(body);
+            if body.len() % 2 == 1 {
+                archive.push(b'\n');
+            }
+        }
+        let path = directory.path().join("libx.lib");
+        let link = directory.path().join("store-copy");
+        std::fs::write(&path, &archive).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        let mut expected = archive.clone();
+        assert!(crate::ar::normalize_member_dates(&mut expected));
+
+        normalize_archive_dates(&path).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert_eq!(std::fs::read(&link).unwrap(), archive);
+        // Already rewritten: nothing left to change.
+        normalize_archive_dates(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
     #[test]
     fn archive_dates_tell_a_short_file_from_an_unreadable_one() {
         let directory = tempfile::tempdir().unwrap();

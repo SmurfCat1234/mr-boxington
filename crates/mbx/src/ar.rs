@@ -72,7 +72,7 @@ impl ArDeterminism {
 pub(crate) const ARCHIVE_MAGIC: &[u8] = b"!<arch>\n";
 
 /// The date `lib.exe /Brepro` writes in every archive member header.
-const REPRODUCIBLE_DATE: &[u8; 12] = b"-1          ";
+pub(crate) const REPRODUCIBLE_DATE: &[u8; 12] = b"-1          ";
 
 /// Rewrite the member-header dates of a common-format (`!<arch>`) archive the
 /// way `lib.exe /Brepro` does, returning whether anything changed.
@@ -85,47 +85,75 @@ const REPRODUCIBLE_DATE: &[u8; 12] = b"-1          ";
 /// writes on its `//` name table. Anything that does not parse as an archive,
 /// including one whose last member runs past the end, leaves the bytes
 /// untouched.
+#[cfg(test)]
 pub(crate) fn normalize_member_dates(bytes: &mut [u8]) -> bool {
-    const HEADER: usize = 60;
-    if !bytes.starts_with(ARCHIVE_MAGIC) {
-        return false;
+    let length = bytes.len() as u64;
+    let dates = member_dates_to_rewrite(&mut std::io::Cursor::new(&*bytes), length)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    for date in &dates {
+        let date = usize::try_from(*date).expect("offset within the slice");
+        bytes[date..date + 12].copy_from_slice(REPRODUCIBLE_DATE);
+    }
+    !dates.is_empty()
+}
+
+/// The offsets of the member-header dates [`normalize_member_dates`] would
+/// rewrite in an archive of `length` bytes, reading only its headers.
+/// `None` when the bytes do not parse as a common-format archive; an error
+/// only when reading fails.
+pub(crate) fn member_dates_to_rewrite(
+    archive: &mut (impl std::io::Read + std::io::Seek),
+    length: u64,
+) -> std::io::Result<Option<Vec<u64>>> {
+    use std::io::SeekFrom;
+    const HEADER: u64 = 60;
+    let mut magic = [0_u8; ARCHIVE_MAGIC.len()];
+    archive.seek(SeekFrom::Start(0))?;
+    if length < magic.len() as u64 {
+        return Ok(None);
+    }
+    archive.read_exact(&mut magic)?;
+    if magic != ARCHIVE_MAGIC {
+        return Ok(None);
     }
     let mut dates = Vec::new();
-    let mut offset = ARCHIVE_MAGIC.len();
-    while offset < bytes.len() {
-        let Some(header) = bytes.get(offset..offset + HEADER) else {
-            return false;
-        };
+    let mut offset = magic.len() as u64;
+    let mut header = [0_u8; HEADER as usize];
+    while offset < length {
+        if length - offset < HEADER {
+            return Ok(None);
+        }
+        archive.seek(SeekFrom::Start(offset))?;
+        archive.read_exact(&mut header)?;
         if &header[58..60] != b"`\n" {
-            return false;
+            return Ok(None);
         }
         let Some(size) = std::str::from_utf8(&header[48..58])
             .ok()
-            .and_then(|text| text.trim_end().parse::<usize>().ok())
+            .and_then(|text| text.trim_end().parse::<u64>().ok())
         else {
-            return false;
+            return Ok(None);
         };
         let date = &header[16..28];
         let digits = date.iter().take_while(|byte| byte.is_ascii_digit()).count();
         if digits == 0 || date[digits..].iter().any(|byte| *byte != b' ') {
             if date != REPRODUCIBLE_DATE && date.iter().any(|byte| *byte != b' ') {
-                return false;
+                return Ok(None);
             }
         } else if date[..digits].iter().any(|byte| *byte != b'0') {
             dates.push(offset + 16);
         }
         let Some(next) = (offset + HEADER)
             .checked_add(size)
-            .filter(|next| *next <= bytes.len())
+            .filter(|next| *next <= length)
         else {
-            return false;
+            return Ok(None);
         };
         offset = next + next % 2;
     }
-    for date in &dates {
-        bytes[*date..*date + 12].copy_from_slice(REPRODUCIBLE_DATE);
-    }
-    !dates.is_empty()
+    Ok(Some(dates))
 }
 
 /// Whether mbx should set `ZERO_AR_DATE` for a build script.
