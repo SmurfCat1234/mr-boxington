@@ -397,6 +397,39 @@ fn msvc_pathmap_spells_the_directory_with_backslashes() {
     assert_eq!(portable.arguments[1..], MSVC_DETERMINISTIC);
 }
 
+/// With `share_workspace_root`, cl.exe also maps the workspace root, after
+/// the `OUT_DIR` inside it, so the more specific map stays first.
+#[cfg(windows)]
+#[test]
+fn msvc_maps_the_shared_workspace_root_after_out_dir() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().to_str().unwrap().to_owned();
+    let out_dir = format!("{workspace}\\target\\debug\\build\\vh-0123456789abcdef\\out");
+    let mappings = [
+        PathMapping::new(directory.path().join("target"), "target"),
+        PathMapping::new(directory.path(), "workspace"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Msvc,
+        [out_dir.clone(), workspace.clone()],
+    );
+    let maps: Vec<_> = portable
+        .arguments
+        .iter()
+        .filter_map(|argument| argument.to_str()?.strip_prefix("/pathmap:"))
+        .map(|map| map.split_once('=').unwrap().0.to_owned())
+        .collect();
+    assert_eq!(maps, [out_dir.clone(), workspace.clone()]);
+    assert_eq!(portable.values, [out_dir, workspace]);
+    assert!(
+        portable
+            .arguments
+            .iter()
+            .any(|argument| argument == "/experimental:deterministic")
+    );
+}
+
 #[test]
 fn a_failed_before_snapshot_cannot_be_replaced_by_a_successful_later_walk() {
     let root = tempfile::tempdir().unwrap();

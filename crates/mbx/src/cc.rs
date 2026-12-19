@@ -665,6 +665,21 @@ struct Portable {
     values: Vec<String>,
 }
 
+/// The workspace root, when `share_workspace_root` asks compilations not to
+/// record their checkout.
+///
+/// Mapped after `OUT_DIR`, which can lie inside it, so the more specific map
+/// comes first. For cl.exe this is the only way two checkouts compile the
+/// same object: `/pathmap` also rewrites `__FILE__`, and the names cl.exe
+/// gives lambdas hash the source's path, so without the map an object that
+/// uses a lambda differs in every checkout even with no debug information.
+/// The option already accepts that trade for Rust's `file!()`.
+fn shared_workspace_root() -> Option<String> {
+    session::share_workspace_root_requested()
+        .then(|| std::env::var(session::WORKSPACE_ROOT_ENV).ok())
+        .flatten()
+}
+
 /// What cl.exe needs besides `/pathmap` for the mapping to take effect.
 pub(crate) const MSVC_DETERMINISTIC: [&str; 2] = ["/experimental:deterministic", "/wd5048"];
 
@@ -697,7 +712,8 @@ impl Portable {
                     .iter()
                     .filter(|_| session::share_out_dir_requested())
                     .filter_map(|name| std::env::var(name).ok()),
-            );
+            )
+            .chain(shared_workspace_root());
         Self::from_values(mappings, family, values)
     }
 
