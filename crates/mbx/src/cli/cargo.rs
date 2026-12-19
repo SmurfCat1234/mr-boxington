@@ -1265,15 +1265,33 @@ fn zero_ar_date_set(invocation: &Path, arguments: &[String]) -> Option<bool> {
     if cli_zero_ar_date(arguments, invocation)? {
         return Some(true);
     }
-    configured_zero_ar_date(invocation, cargo_config2::ResolveOptions::default())
+    configured_zero_ar_date(invocation, None)
 }
 
 /// Whether Cargo's configuration files for `invocation` set `ZERO_AR_DATE`
 /// in its `[env]` table, forced or not: either way the script finds it set.
+/// `cargo_home` overrides where Cargo's home is. `None` when a file cannot
+/// be read, or includes others, which the resolver does not follow.
 pub(super) fn configured_zero_ar_date(
     invocation: &Path,
-    options: cargo_config2::ResolveOptions,
+    cargo_home: Option<PathBuf>,
 ) -> Option<bool> {
+    let files: Vec<_> = match &cargo_home {
+        Some(home) => {
+            cargo_config2::Walk::with_cargo_home(invocation, Some(home.clone())).collect()
+        }
+        None => cargo_config2::Walk::new(invocation).collect(),
+    };
+    for path in files {
+        let value: toml::Value = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        if value.get("include").is_some() {
+            return None;
+        }
+    }
+    let options = match cargo_home {
+        Some(home) => cargo_config2::ResolveOptions::default().cargo_home(home),
+        None => cargo_config2::ResolveOptions::default(),
+    };
     let config = cargo_config2::Config::load_with_options(invocation, options).ok()?;
     Some(config.env.keys().any(|name| names_zero_ar_date(name)))
 }

@@ -1473,12 +1473,7 @@ fn zero_ar_date_in_cargo_env_is_seen() {
     let directory = tempfile::tempdir().unwrap();
     // A Cargo home of its own, so the developer's configuration stays out.
     let home = tempfile::tempdir().unwrap();
-    let configured = || {
-        configured_zero_ar_date(
-            directory.path(),
-            cargo_config2::ResolveOptions::default().cargo_home(home.path().to_path_buf()),
-        )
-    };
+    let configured = || configured_zero_ar_date(directory.path(), Some(home.path().to_path_buf()));
     assert_eq!(configured(), Some(false));
     std::fs::create_dir(directory.path().join(".cargo")).unwrap();
     std::fs::write(
@@ -1494,6 +1489,18 @@ fn zero_ar_date_in_cargo_env_is_seen() {
     .unwrap();
     assert_eq!(configured(), Some(cfg!(windows)));
     std::fs::write(directory.path().join(".cargo/config.toml"), "[env\n").unwrap();
+    assert_eq!(configured(), None);
+    // Cargo follows an `include`, which the resolver does not.
+    std::fs::write(
+        directory.path().join(".cargo/config.toml"),
+        "include = [\"more.toml\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join(".cargo/more.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
     assert_eq!(configured(), None);
 }
 

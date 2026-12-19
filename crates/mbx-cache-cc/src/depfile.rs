@@ -672,6 +672,18 @@ fn case_folded_prefix<'a>(ancestor: &Path, descendant: &'a Path) -> Option<(Path
     {
         return None;
     }
+    // A component spelled differently in the two paths must be one real
+    // directory, not a link or junction: a link can be retargeted later,
+    // and the walk that replays the manifest does not follow it.
+    let mut left = PathBuf::new();
+    let mut right = PathBuf::new();
+    for (ancestor_part, prefix_part) in ancestor.components().zip(prefix.components()) {
+        left.push(ancestor_part);
+        right.push(prefix_part);
+        if ancestor_part != prefix_part && (is_reparse_point(&left) || is_reparse_point(&right)) {
+            return None;
+        }
+    }
     let same = match (
         std::fs::canonicalize(ancestor),
         std::fs::canonicalize(&prefix),
@@ -680,6 +692,17 @@ fn case_folded_prefix<'a>(ancestor: &Path, descendant: &'a Path) -> Option<(Path
         _ => false,
     };
     same.then_some((prefix, components.as_path()))
+}
+
+/// Whether `path` is a symbolic link, junction or other reparse point, or
+/// cannot be inspected.
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(path).map_or(true, |metadata| {
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    })
 }
 
 #[cfg(not(windows))]
