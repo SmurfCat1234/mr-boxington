@@ -435,11 +435,21 @@ fn pin_donor_shims(donor_profile: &Path, profile: &Path) {
 }
 
 /// Which dates the archives of a build-script run in `unit` carry, as its
-/// run recorded them: `None` when nothing was recorded.
+/// latest run recorded them: `None` when nothing was recorded.
+///
+/// Cargo stamps `run/invoked.timestamp` before every run of the script, and
+/// mbx writes its record after the run, so a record older than that stamp
+/// belongs to an earlier run: one whose record could not be cleared, or a
+/// later run that did not go through mbx at all.
 #[cfg(windows)]
 fn recorded_archive_dates(unit: &Path) -> Option<bool> {
-    let recorded =
-        std::fs::read_to_string(unit.join(crate::build_script::ARCHIVE_DATES_STAMP)).ok()?;
+    let record = unit.join(crate::build_script::ARCHIVE_DATES_STAMP);
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|metadata| metadata.modified());
+    let invoked = modified(&unit.join("run").join("invoked.timestamp")).ok()?;
+    if modified(&record).ok()? < invoked {
+        return None;
+    }
+    let recorded = std::fs::read_to_string(record).ok()?;
     match recorded.as_str() {
         crate::build_script::ARCHIVES_REWRITTEN => Some(true),
         crate::build_script::ARCHIVES_UNTOUCHED => Some(false),

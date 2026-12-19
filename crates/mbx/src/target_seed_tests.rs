@@ -881,6 +881,8 @@ fn symbolic_links_are_recreated_pointing_into_the_copy() {
 fn run_output(unit: &Path, out_dir: &Path, stdout: &str) {
     std::fs::create_dir_all(unit.join("run")).unwrap();
     #[cfg(windows)]
+    invoked_before_now(unit);
+    #[cfg(windows)]
     std::fs::write(
         unit.join(crate::build_script::ARCHIVE_DATES_STAMP),
         crate::build_script::ARCHIVES_REWRITTEN,
@@ -1541,13 +1543,24 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
         ("1111111111111111", Some(ARCHIVES_REWRITTEN)),
         ("2222222222222222", Some(ARCHIVES_UNTOUCHED)),
         ("4444444444444444", None),
+        ("5555555555555555", Some(ARCHIVES_REWRITTEN)),
     ] {
         let run = unit(&profile, "serde", hash);
         std::fs::create_dir_all(run.join("run")).unwrap();
+        invoked_before_now(&run);
         if let Some(recorded) = recorded {
             std::fs::write(run.join(ARCHIVE_DATES_STAMP), recorded).unwrap();
         }
     }
+    // A record from an earlier run: the script ran again after it, without
+    // mbx or with a record that could not be cleared.
+    let stale = profile.join("build/serde/5555555555555555");
+    std::fs::File::options()
+        .write(true)
+        .open(stale.join("run/invoked.timestamp"))
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
     unit(&profile, "serde", "3333333333333333");
 
     for (mode, copied, skipped) in [
@@ -1567,7 +1580,21 @@ fn a_build_script_run_is_copied_only_under_its_archive_policy() {
         assert!(build.join(copied).is_dir(), "{mode:?}");
         assert!(!build.join(skipped).exists(), "{mode:?}");
         assert!(!build.join("4444444444444444").exists(), "{mode:?}");
+        assert!(!build.join("5555555555555555").exists(), "{mode:?}");
         // A unit that is not a build-script run is copied either way.
         assert!(build.join("3333333333333333").is_dir(), "{mode:?}");
     }
+}
+
+/// Cargo's stamp for the start of a build script's latest run, an hour ago.
+#[cfg(windows)]
+fn invoked_before_now(unit: &Path) {
+    let invoked = unit.join("run/invoked.timestamp");
+    std::fs::write(&invoked, b"").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&invoked)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(60 * 60))
+        .unwrap();
 }
