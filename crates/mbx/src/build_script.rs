@@ -550,24 +550,30 @@ fn apply_ar_determinism(command: &mut Command) {
 /// no way to ask it not to from the environment. Without this, every run of a
 /// `cc` build script hands Cargo a new archive digest even when every object
 /// in it was restored, and everything that links it misses.
-fn normalize_out_dir_archives() {
+///
+/// Returns whether every archive now has the dates the policy promises, so a
+/// run whose rewrite failed is not published under a key that says it did.
+fn normalize_out_dir_archives() -> bool {
     if !rewrites_archive_dates() {
-        return;
+        return true;
     }
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
-        return;
+        return true;
     };
     let Ok(files) = walk_files(&out_dir) else {
-        return;
+        return false;
     };
+    let mut normalized = true;
     for path in files {
         if let Err(error) = normalize_archive_dates(&path) {
+            normalized = false;
             session::report_shim_warning(&format!(
                 "archive dates in {} were not normalized: {error}",
                 path.display()
             ));
         }
     }
+    normalized
 }
 
 /// Whether this run rewrites the dates of the archives in `OUT_DIR`.
@@ -658,7 +664,9 @@ pub(crate) fn run_real() -> ExitCode {
     match command.status() {
         Ok(status) => {
             if status.success() {
-                normalize_out_dir_archives();
+                // Nothing is published from here, so a failure has only
+                // been reported.
+                let _ = normalize_out_dir_archives();
             }
             crate::materialize::exit_code(status)
         }
@@ -747,9 +755,13 @@ pub(crate) fn run() -> Result<ExitCode> {
     if !output.status.success() {
         return Ok(crate::materialize::exit_code(output.status));
     }
-    normalize_out_dir_archives();
+    let archives_normalized = normalize_out_dir_archives();
 
     let caching = (|| -> Result<()> {
+        if !archives_normalized {
+            record_bypass("build-script-archive-dates");
+            return Ok(());
+        }
         let CheckoutHead::Read(commit) = &head else {
             record_bypass("build-script-unreadable-head");
             return Ok(());
