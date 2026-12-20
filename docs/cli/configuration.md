@@ -685,7 +685,7 @@ mbx gives rustc a shared, content-addressed `OUT_DIR` in the cache directory and
 
 Remap the workspace root so compilations do not record their checkout.
 
-A crate rebuilt in a second checkout then comes out byte-identical, so its dependents still share. Source paths in debug information and panic messages name a placeholder instead. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+A crate rebuilt in a second checkout then comes out byte-identical, so its dependents still share. Source paths in debug information and panic messages name a placeholder instead. C and C++ objects compiled by build scripts map the root in their debug information too. With cl.exe the map also rewrites `__FILE__`, which is what lets an object that uses a lambda match across checkouts; GCC and Clang keep `__FILE__` as it is. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
 ### `shared_incremental`
 

@@ -397,6 +397,85 @@ fn msvc_pathmap_spells_the_directory_with_backslashes() {
     assert_eq!(portable.arguments[1..], MSVC_DETERMINISTIC);
 }
 
+/// With `share_workspace_root`, cl.exe also maps the workspace root, after
+/// the `OUT_DIR` inside it: cl.exe applies the first `/pathmap` that matches,
+/// so the more specific map has to come first.
+#[cfg(windows)]
+#[test]
+fn msvc_maps_the_shared_workspace_root_after_out_dir() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().to_str().unwrap().to_owned();
+    let out_dir = format!("{workspace}\\target\\debug\\build\\vh-0123456789abcdef\\out");
+    let mappings = [
+        PathMapping::new(directory.path().join("target"), "target"),
+        PathMapping::new(directory.path(), "workspace"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Msvc,
+        ordered_with_workspace_root(
+            CcCompilerFamily::Msvc,
+            [out_dir.clone()],
+            Some(workspace.clone()),
+        ),
+    );
+    let maps: Vec<_> = portable
+        .arguments
+        .iter()
+        .filter_map(|argument| argument.to_str()?.strip_prefix("/pathmap:"))
+        .map(|map| map.split_once('=').unwrap().0.to_owned())
+        .collect();
+    assert_eq!(maps, [out_dir.clone(), workspace.clone()]);
+    assert_eq!(portable.values, [out_dir, workspace]);
+    assert!(
+        portable
+            .arguments
+            .iter()
+            .any(|argument| argument == "/experimental:deterministic")
+    );
+}
+
+/// GCC and Clang apply the last `-fdebug-prefix-map` that matches, so the
+/// workspace root goes before the working directory and `OUT_DIR` inside it,
+/// which then still win for their own files.
+#[test]
+fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().to_str().unwrap().to_owned();
+    let member = directory.path().join("member");
+    let out_dir = directory
+        .path()
+        .join("target")
+        .join("debug")
+        .join("build")
+        .join("vh-0123456789abcdef")
+        .join("out");
+    let member = member.to_str().unwrap().to_owned();
+    let out_dir = out_dir.to_str().unwrap().to_owned();
+    let mappings = [
+        PathMapping::new(directory.path().join("target"), "target"),
+        PathMapping::new(directory.path(), "workspace"),
+    ];
+    for family in [CcCompilerFamily::Gcc, CcCompilerFamily::Clang] {
+        let portable = Portable::from_values(
+            &mappings,
+            family,
+            ordered_with_workspace_root(
+                family,
+                [member.clone(), out_dir.clone()],
+                Some(workspace.clone()),
+            ),
+        );
+        let maps: Vec<_> = portable
+            .arguments
+            .iter()
+            .filter_map(|argument| argument.to_str()?.strip_prefix("-fdebug-prefix-map="))
+            .map(|map| map.split_once('=').unwrap().0.to_owned())
+            .collect();
+        assert_eq!(maps, [workspace.clone(), member.clone(), out_dir.clone()]);
+    }
+}
+
 #[test]
 fn a_failed_before_snapshot_cannot_be_replaced_by_a_successful_later_walk() {
     let root = tempfile::tempdir().unwrap();
