@@ -273,7 +273,7 @@ fn main() {
             $escaped = (Join-Path $second 'data\message.txt').Replace('\', '\\')
             $source = Get-Content -Raw -LiteralPath $generated[0].FullName
             $source.Contains("`"$escaped`"") | Should -BeTrue -Because $source
-            (& target\debug\escaped-root-fixture.exe | Out-String) | Should -Be 'shared message'
+            (& target\debug\escaped-root-fixture.exe | Out-String).Trim() | Should -Be 'shared message'
         } finally {
             foreach ($name in $original.Keys) {
                 [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process')
