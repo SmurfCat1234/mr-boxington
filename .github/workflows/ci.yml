@@ -20,8 +20,8 @@ jobs:
   # Lint, policy, and documentation checks. They share no state with the Linux
   # tests below, so the two jobs run side by side instead of one after the other.
   lint:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,9 +31,11 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 0s
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (fork: GitHub-hosted runners)
+      # fork: a restored cache can hold read-only build output that rustc must overwrite
+      - name: Make the restored build output writable
+        shell: bash
+        run: if [ -d target ]; then chmod -R u+w target; fi
       - name: Install Rust lint components and test target
         run: |
           rustup component add rustfmt clippy
@@ -83,8 +85,8 @@ jobs:
 
   # Build and test on the host Linux target; musl, macOS, and Windows follow below.
   linux:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,9 +95,11 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 0s
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (fork: GitHub-hosted runners)
+      # fork: a restored cache can hold read-only build output that rustc must overwrite
+      - name: Make the restored build output writable
+        shell: bash
+        run: if [ -d target ]; then chmod -R u+w target; fi
       - name: Install Rust test target
         run: rustup target add wasm32-unknown-unknown
       - name: Run build and tests
@@ -109,7 +113,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            runner: namespace-profile-endev-macos-arm64;overrides.cache-tag=cache
+            runner: macos-latest
           - os: windows-latest
             runner: windows-latest
           # Every Linux binary a release ships is musl, while the Linux job
@@ -120,10 +124,10 @@ jobs:
           # against 5 for x86_64 and set the length of the whole workflow, and
           # macOS arm64 already covers the aarch64 code paths.
           - os: ubuntu-latest
-            runner: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+            runner: ubuntu-latest
             target: x86_64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 360
     env:
       # Empty for the host-target jobs, which pass no `--target` at all and
       # keep cargo's default directory layout.
@@ -144,9 +148,12 @@ jobs:
         with:
           minimum_release_age: 0s
       - if: matrix.os != 'windows-latest'
-        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (fork: GitHub-hosted runners)
+      # fork: a restored cache can hold read-only build output that rustc must overwrite
+      - name: Make the restored build output writable
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: if [ -d target ]; then chmod -R u+w target; fi
       - if: matrix.os == 'windows-latest'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -198,7 +205,7 @@ jobs:
   # own job so it runs beside the Windows tests rather than after them.
   lint-windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -210,8 +217,8 @@ jobs:
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   compatibility:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
     env:
       RUSTUP_TOOLCHAIN: "1.91"
     steps:
@@ -220,9 +227,11 @@ jobs:
           persist-credentials: false
       - name: Install the minimum supported Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (fork: GitHub-hosted runners)
+      # fork: a restored cache can hold read-only build output that rustc must overwrite
+      - name: Make the restored build output writable
+        shell: bash
+        run: if [ -d target ]; then chmod -R u+w target; fi
       - name: Check MSRV
         run: cargo check --locked --workspace --all-targets
       - name: Check without a TLS backend
@@ -234,7 +243,7 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 360
     env:
       RUSTUP_TOOLCHAIN: nightly
     steps:
@@ -264,17 +273,19 @@ jobs:
   # stable; the fixtures it drives build under the latest nightly, so upcoming
   # Cargo changes reach mbx here before they reach a stable release.
   nightly:
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install nightly
         run: rustup toolchain install nightly --profile minimal
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (fork: GitHub-hosted runners)
+      # fork: a restored cache can hold read-only build output that rustc must overwrite
+      - name: Make the restored build output writable
+        shell: bash
+        run: if [ -d target ]; then chmod -R u+w target; fi
       - name: Build the end-to-end tests
         shell: bash
         run: |
@@ -297,7 +308,7 @@ jobs:
       - linux
       - nightly
       - test
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    runs-on: ubuntu-latest
     timeout-minutes: 1
     # Run on success or upstream failure but skip when the workflow is cancelled
     # — `always()` would override `cancel-in-progress` and waste a runner.
