@@ -193,7 +193,13 @@ fn a_short_name_include_directory_covers_a_child_reported_by_its_long_name() {
 
 #[test]
 fn only_eight_dot_three_shapes_read_as_short_aliases() {
-    for alias in ["CARGO~1", "INDEXC~1.IO-", "AWS-LC~1.0", "PROGRA~2"] {
+    for alias in [
+        "CARGO~1",
+        "INDEXC~1.IO-",
+        "AWS-LC~1.0",
+        "PROGRA~2",
+        "ÄÖÜÉÈ~1.ÄB",
+    ] {
         assert!(names_a_short_alias(Path::new(alias)), "{alias}");
     }
     for name in [
@@ -206,6 +212,26 @@ fn only_eight_dot_three_shapes_read_as_short_aliases() {
     ] {
         assert!(!names_a_short_alias(Path::new(name)), "{name}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn only_differing_components_are_read_for_a_short_alias() {
+    let ancestor = Path::new(r"C:\Users\RUNNER~1\work\a\include");
+    // Both pass through the same alias, but `a` and `b` cannot be one
+    // directory: no filesystem call is needed to tell them apart.
+    assert!(!prefixes_may_name_one_directory(
+        ancestor,
+        Path::new(r"C:\Users\RUNNER~1\work\b\include\openssl"),
+    ));
+    assert!(prefixes_may_name_one_directory(
+        ancestor,
+        Path::new(r"c:\users\runneradmin\work\a\include\openssl"),
+    ));
+    assert!(prefixes_may_name_one_directory(
+        Path::new(r"C:\Users\me\CARGO~1\registry\AWS-LC~1.0\include"),
+        Path::new(r"c:\users\me\.cargo\registry\aws-lc-sys-0.45.0\include\openssl"),
+    ));
 }
 
 #[cfg(unix)]
