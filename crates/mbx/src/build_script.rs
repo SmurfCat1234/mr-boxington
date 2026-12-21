@@ -54,8 +54,10 @@ pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 /// so version 2 files predictions under new keys: every script runs once more
 /// and records its portability from the current search. Results stored under
 /// a version 1 prediction stay unreachable unless the current search finds
-/// the same output portable, and then they are. The payload schema and the
-/// action schema are unchanged, so released readers of shared manifests and
+/// the same output portable, and then they are, except on Windows, where
+/// [`Action::stream_aliases`] keeps them apart because their streams may not
+/// have been normalized the current way. The payload schema and the action
+/// schema version are unchanged, so released readers of shared manifests and
 /// deployed cache servers are unaffected.
 const INVOCATION_VERSION: u8 = 2;
 
@@ -111,8 +113,22 @@ struct Action<'a> {
     /// in every profile that compiles it identically, yet a script can read
     /// the profile out of `OUT_DIR` and emit something that names it.
     profile: &'a str,
+    /// [`STREAM_ALIASES`] on Windows, where a script's stdout and stderr name
+    /// a root by its resolved path without `\\?\` or by an 8.3 short name and
+    /// both now normalize to the root's placeholder. A result stored before
+    /// that kept those spellings literally, and the stream of a script that
+    /// prints one changes while nothing else in its key does: a local cache
+    /// would refuse the new result as a conflicting one for the same key, and
+    /// a shared cache would go on restoring the old stream, naming the
+    /// checkout that published it (jdx/mr-boxington#1306). Absent elsewhere,
+    /// where these aliases do not exist, so those keys stay as they were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_aliases: Option<&'static str>,
     version: u8,
 }
+
+/// See [`Action::stream_aliases`].
+const STREAM_ALIASES: &str = "plain-and-short";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1399,6 +1415,7 @@ fn build_action(
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
         profile: &profile,
+        stream_aliases: cfg!(windows).then_some(STREAM_ALIASES),
         version: ACTION_SCHEMA_VERSION,
     })?;
     let digest = CacheDigest::blake3(&bytes);
@@ -3844,6 +3861,36 @@ mod tests {
         assert_eq!(descriptor["environment"]["CARGO_PKG_NAME"], *digest);
         assert_eq!(descriptor["cargo_environment"]["CARGO_PKG_NAME"], *digest);
         assert!(descriptor["environment"][UNSET].is_null());
+    }
+
+    /// Windows streams normalize resolved roots without `\\?\` and 8.3 short
+    /// names, which results stored earlier kept literally, so their keys say
+    /// so. Elsewhere there are no such aliases and the key stays as it was.
+    #[test]
+    fn the_action_descriptor_names_windows_stream_aliases_only_on_windows() {
+        let prediction = Prediction {
+            default_package: false,
+            embedded_roots: Vec::new(),
+            environment: Vec::new(),
+            head: false,
+            inputs: Vec::new(),
+            link_dirs: Vec::new(),
+            portable_out_dir: true,
+            version: 5,
+        };
+        let (bytes, _) = build_action(
+            &CacheDigest::blake3(b"binary"),
+            &prediction,
+            &CheckoutHead::Read(None),
+        )
+        .unwrap()
+        .unwrap();
+        let descriptor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if cfg!(windows) {
+            assert_eq!(descriptor["stream_aliases"], STREAM_ALIASES);
+        } else {
+            assert!(descriptor.get("stream_aliases").is_none());
+        }
     }
 
     #[test]
