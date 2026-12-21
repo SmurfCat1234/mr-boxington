@@ -2291,14 +2291,26 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
 /// search for the single-backslash path alone called that output portable, so
 /// another checkout restored it and compiled the first checkout's files. A
 /// symlink-resolved spelling also counts without Windows' verbatim `\\?\`
-/// prefix, which a script that strips it (as `dunce` does) never writes.
+/// prefix, which a script that strips it (as `dunce` does) never writes, and
+/// each form also counts by its 8.3 short name
+/// ([`crate::materialize::short_name_alias`]).
 fn output_spellings(needles: &BTreeSet<String>) -> BTreeSet<String> {
     let mut spellings = BTreeSet::new();
     for needle in needles {
         let plain = crate::target_plain::without_verbatim_prefix(PathBuf::from(needle))
             .to_string_lossy()
             .into_owned();
-        for form in [needle.as_str(), plain.as_str()] {
+        // The 8.3 short spelling, on a volume that keeps them: Windows hands
+        // it to some tools, which then print it.
+        let short = [needle.as_str(), plain.as_str()]
+            .into_iter()
+            .filter_map(|form| crate::materialize::short_name_alias(Path::new(form)))
+            .map(|short| short.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for form in [needle.as_str(), plain.as_str()]
+            .into_iter()
+            .chain(short.iter().map(String::as_str))
+        {
             if form.is_empty() {
                 continue;
             }
@@ -4116,6 +4128,35 @@ mod tests {
             "include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/locales/de.ftl\"));\n"
         ));
         assert!(!manifest_dir_found_in(r"C:\\work\\other\\crates\\i18n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_root_written_by_its_short_name_is_embedded() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest_dir = directory
+            .path()
+            .join("a package directory too long for 8.3");
+        std::fs::create_dir(&manifest_dir).unwrap();
+        let Some(short) = crate::materialize::short_name_alias(&manifest_dir) else {
+            eprintln!("skipped: this volume keeps no 8.3 short names");
+            return;
+        };
+        let out_dir = directory.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        for written in [
+            format!("{}\\data\\msg.txt", short.display()),
+            format!("{:?}", short.join("data").join("msg.txt").to_string_lossy()),
+            format!("{}/data/msg.txt", short.display()),
+        ] {
+            std::fs::write(out_dir.join("generated.rs"), &written).unwrap();
+            let roots = [(
+                "CARGO_MANIFEST_DIR",
+                BTreeSet::from([manifest_dir.to_string_lossy().into_owned()]),
+            )];
+            let (found, _) = search_output_tree(&out_dir, &roots, None).unwrap();
+            assert_eq!(found, ["CARGO_MANIFEST_DIR"], "{written}");
+        }
     }
 
     #[cfg(windows)]

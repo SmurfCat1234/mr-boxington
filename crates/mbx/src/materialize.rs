@@ -1115,7 +1115,8 @@ pub(crate) fn normalize_output_text_with_aliases(
 ///
 /// On Windows the resolved path carries the verbatim `\\?\` prefix, which a
 /// script that resolves a path and strips it (as `dunce` does) never prints,
-/// so the plain form is an alias too.
+/// so the plain form is an alias too, and so is the 8.3 short name of the
+/// root and of its resolved path (see [`short_name_alias`]).
 pub(crate) fn with_resolved_root_aliases(mappings: &[PathMapping]) -> Vec<PathMapping> {
     let mut aliases = mappings.to_vec();
     for mapping in mappings {
@@ -1123,7 +1124,10 @@ pub(crate) fn with_resolved_root_aliases(mappings: &[PathMapping]) -> Vec<PathMa
             continue;
         };
         let plain = crate::target_plain::without_verbatim_prefix(resolved.clone());
-        for alias in [resolved, plain] {
+        let short = [&mapping.root, &plain]
+            .into_iter()
+            .filter_map(|path| short_name_alias(path));
+        for alias in [resolved, plain.clone()].into_iter().chain(short) {
             if alias != mapping.root
                 && !aliases.iter().any(|existing| {
                     existing.root == alias && existing.placeholder == mapping.placeholder
@@ -1163,6 +1167,48 @@ pub(crate) fn denormalize_output_json(bytes: &[u8], mappings: &[PathMapping]) ->
         text = replace_bytes(&text, placeholder.as_bytes(), root.as_bytes());
     }
     text
+}
+
+/// The 8.3 short spelling of an existing `path`, when it differs from `path`.
+///
+/// On a volume that keeps 8.3 names, Windows hands some tools a directory as
+/// `C:\LONGNA~1\...`, and they print it that way: aws-lc-sys's build script
+/// reports its `OUT_DIR` in `cargo:root=` and `cargo:include=` like that. A
+/// search for the long name alone leaves the short one naming the checkout
+/// that ran the script. `None` off Windows, on a volume without short names
+/// (ReFS has none), and for a path that does not exist.
+#[cfg(windows)]
+pub(crate) fn short_name_alias(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let capacity = u32::try_from(buffer.len()).ok()?;
+        let length =
+            unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), capacity) } as usize;
+        if length == 0 {
+            return None;
+        }
+        if length < buffer.len() {
+            buffer.truncate(length);
+            break;
+        }
+        // Too small: `length` is the size needed, terminator included.
+        buffer.resize(length, 0);
+    }
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
+    (short.as_os_str() != path.as_os_str()).then_some(short)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn short_name_alias(_path: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// The ways text can write `root`, each with the suffix of the placeholder
@@ -1982,6 +2028,45 @@ mod windows_tests {
         let mut perms = std::fs::metadata(path).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    /// A directory under a fresh temporary directory, with its 8.3 short
+    /// name, or `None` where the volume keeps no short names.
+    fn long_named_directory(parent: &Path) -> Option<(PathBuf, PathBuf)> {
+        let long = parent.join("a directory name too long for 8.3");
+        std::fs::create_dir(&long).unwrap();
+        let short = short_name_alias(&long)?;
+        assert!(short.to_string_lossy().contains('~'), "{}", short.display());
+        Some((long, short))
+    }
+
+    #[test]
+    fn a_root_s_short_name_is_normalized() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some((out_dir, short)) = long_named_directory(directory.path()) else {
+            eprintln!("skipped: this volume keeps no 8.3 short names");
+            return;
+        };
+        let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
+        // aws-lc-sys prints its OUT_DIR like this, separators mixed.
+        let printed = format!(
+            "cargo:root={0}\ncargo:include={0}/include\ncargo:libdir={0}\\lib\n",
+            short.display()
+        );
+        let normalized = normalize_output_text_with_aliases(printed.as_bytes(), &mappings);
+        assert_eq!(
+            String::from_utf8_lossy(&normalized),
+            "cargo:root=${build_script_out_dir}\ncargo:include=${build_script_out_dir}/include\ncargo:libdir=${build_script_out_dir}\\lib\n",
+        );
+        // A restore writes the receiver's own path, in its long spelling.
+        assert_eq!(
+            denormalize_output_text(&normalized, &mappings),
+            format!(
+                "cargo:root={0}\ncargo:include={0}/include\ncargo:libdir={0}\\lib\n",
+                out_dir.display()
+            )
+            .as_bytes(),
+        );
     }
 
     #[test]
