@@ -44,6 +44,21 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// schema newer than the one it knows.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 
+/// The version in the key a build script's prediction is filed under.
+///
+/// Version 1 predictions judged portability by searching the output for each
+/// root only as it is spelled in the environment, so a script that wrote a
+/// root with escaped backslashes or forward slashes was called portable, and
+/// its result, naming the checkout that produced it, was restored into others
+/// (jdx/mr-boxington#1306). Their payloads cannot say which search made them,
+/// so version 2 files predictions under new keys: every script runs once more
+/// and records its portability from the current search. Results stored under
+/// a version 1 prediction stay unreachable unless the current search finds
+/// the same output portable, and then they are. The payload schema and the
+/// action schema are unchanged, so released readers of shared manifests and
+/// deployed cache servers are unaffected.
+const INVOCATION_VERSION: u8 = 2;
+
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
     binary_action: &'a CacheDigest,
@@ -756,7 +771,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     let invocation_bytes = canonical_json(&Invocation {
         binary_action: &binary_action,
         kind: ADAPTER,
-        version: 1,
+        version: INVOCATION_VERSION,
     })?;
     let invocation = CacheDigest::blake3(&invocation_bytes);
     let head = checkout_head();
@@ -2267,14 +2282,49 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
     search_output_tree(&root, &roots, commit)
 }
 
-/// Search the tree at `root` for each root's spellings and for `commit`. A
-/// commit also counts in an entry's name, since a restore recreates the names
-/// a run chose; a root's path cannot fit in one name.
+/// Every way generated text can write one of a root's spellings.
+///
+/// A script rarely copies a path into its output byte for byte. Rust's `{:?}`
+/// doubles each backslash, as a C string literal does, and JSON escapes it the
+/// same way; tools also write Windows paths with forward slashes. Aurora's
+/// `aurora-i18n` emits `include_str!("C:\\checkout\\locales\\de.ftl")`, and a
+/// search for the single-backslash path alone called that output portable, so
+/// another checkout restored it and compiled the first checkout's files. A
+/// symlink-resolved spelling also counts without Windows' verbatim `\\?\`
+/// prefix, which a script that strips it (as `dunce` does) never writes.
+fn output_spellings(needles: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut spellings = BTreeSet::new();
+    for needle in needles {
+        let plain = crate::target_plain::without_verbatim_prefix(PathBuf::from(needle))
+            .to_string_lossy()
+            .into_owned();
+        for form in [needle.as_str(), plain.as_str()] {
+            if form.is_empty() {
+                continue;
+            }
+            spellings.extend(
+                crate::materialize::written_spellings(form)
+                    .into_iter()
+                    .map(|(spelling, _)| spelling),
+            );
+        }
+    }
+    spellings
+}
+
+/// Search the tree at `root` for each root's spellings, in every form
+/// [`output_spellings`] gives, and for `commit`. A commit also counts in an
+/// entry's name, since a restore recreates the names a run chose; a root's
+/// path cannot fit in one name.
 fn search_output_tree(
     root: &Path,
     roots: &[(&'static str, BTreeSet<String>)],
     commit: Option<&str>,
 ) -> Result<(Vec<String>, bool)> {
+    let roots = roots
+        .iter()
+        .map(|(name, needles)| (*name, output_spellings(needles)))
+        .collect::<Vec<_>>();
     let mut found = BTreeSet::new();
     let mut found_commit = false;
     let mut search = |haystack: &[u8]| {
@@ -2283,7 +2333,7 @@ fn search_output_tree(
         {
             found_commit = embeds_commit(haystack, commit);
         }
-        for (name, needles) in roots {
+        for (name, needles) in &roots {
             if !found.contains(name)
                 && needles
                     .iter()
@@ -4016,6 +4066,75 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         constant(directory.path(), "abc1234/stamp.json");
         assert!(searched(directory.path()));
+    }
+
+    /// The spellings a generated file can give a Windows checkout's path. The
+    /// search works on bytes, so it reads them the same on every platform.
+    const WINDOWS_MANIFEST_DIR: &str = r"C:\work\checkout\crates\i18n";
+
+    fn manifest_dir_found_in(generated: &str) -> bool {
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(out_dir.path().join("nested")).unwrap();
+        std::fs::write(out_dir.path().join("nested/generated.rs"), generated).unwrap();
+        let roots = [(
+            "CARGO_MANIFEST_DIR",
+            BTreeSet::from([WINDOWS_MANIFEST_DIR.to_owned()]),
+        )];
+        let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+        found == ["CARGO_MANIFEST_DIR"]
+    }
+
+    #[test]
+    fn a_root_written_with_escaped_backslashes_is_embedded() {
+        // What `format!("include_str!({:?})", path)` writes, as Aurora's
+        // aurora-i18n build script does (jdx/mr-boxington#1306).
+        let file = format!("{WINDOWS_MANIFEST_DIR}\\locales\\de.ftl");
+        let generated = format!("pub static DE: &str = include_str!({file:?});\n");
+        assert!(generated.contains(r"C:\\work\\checkout\\crates\\i18n\\locales"));
+        assert!(manifest_dir_found_in(&generated));
+    }
+
+    #[test]
+    fn a_root_written_with_forward_slashes_is_embedded() {
+        assert!(manifest_dir_found_in(
+            "include_str!(\"C:/work/checkout/crates/i18n/locales/de.ftl\");\n"
+        ));
+    }
+
+    #[test]
+    fn a_root_written_inside_a_json_string_is_embedded() {
+        let generated = serde_json::to_string(&serde_json::json!({
+            "locale": format!("{WINDOWS_MANIFEST_DIR}\\locales\\de.ftl"),
+        }))
+        .unwrap();
+        assert!(manifest_dir_found_in(&generated));
+    }
+
+    #[test]
+    fn a_root_absent_in_every_spelling_leaves_the_output_portable() {
+        assert!(!manifest_dir_found_in(
+            "include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/locales/de.ftl\"));\n"
+        ));
+        assert!(!manifest_dir_found_in(r"C:\\work\\other\\crates\\i18n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resolved_root_counts_without_its_verbatim_prefix() {
+        let out_dir = tempfile::tempdir().unwrap();
+        let resolved = std::fs::canonicalize(out_dir.path()).unwrap();
+        let resolved = resolved.to_string_lossy().into_owned();
+        assert!(resolved.starts_with(r"\\?\"), "{resolved}");
+        // What a script that strips the prefix, as `dunce` does, writes.
+        let plain = resolved.trim_start_matches(r"\\?\");
+        std::fs::write(
+            out_dir.path().join("generated.rs"),
+            format!("const OUT: &str = {plain:?};\n"),
+        )
+        .unwrap();
+        let roots = [("OUT_DIR", BTreeSet::from([resolved.clone()]))];
+        let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+        assert_eq!(found, ["OUT_DIR"]);
     }
 
     #[test]

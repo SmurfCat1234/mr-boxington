@@ -1112,13 +1112,25 @@ pub(crate) fn normalize_output_text_with_aliases(
 
 /// The literal and fully resolved roots whose spellings a build script may
 /// emit. Missing roots retain their literal mapping without inventing an alias.
+///
+/// On Windows the resolved path carries the verbatim `\\?\` prefix, which a
+/// script that resolves a path and strips it (as `dunce` does) never prints,
+/// so the plain form is an alias too.
 pub(crate) fn with_resolved_root_aliases(mappings: &[PathMapping]) -> Vec<PathMapping> {
     let mut aliases = mappings.to_vec();
     for mapping in mappings {
-        if let Ok(resolved) = mapping.root.canonicalize()
-            && resolved != mapping.root
-        {
-            aliases.push(PathMapping::new(resolved, &mapping.placeholder));
+        let Ok(resolved) = mapping.root.canonicalize() else {
+            continue;
+        };
+        let plain = crate::target_plain::without_verbatim_prefix(resolved.clone());
+        for alias in [resolved, plain] {
+            if alias != mapping.root
+                && !aliases.iter().any(|existing| {
+                    existing.root == alias && existing.placeholder == mapping.placeholder
+                })
+            {
+                aliases.push(PathMapping::new(alias, &mapping.placeholder));
+            }
         }
     }
     aliases
@@ -1151,6 +1163,25 @@ pub(crate) fn denormalize_output_json(bytes: &[u8], mappings: &[PathMapping]) ->
         text = replace_bytes(&text, placeholder.as_bytes(), root.as_bytes());
     }
     text
+}
+
+/// The ways text can write `root`, each with the suffix of the placeholder
+/// that stands for it: as given, with every backslash doubled the way a Rust
+/// or C string literal escapes it (what Rust's `{:?}` prints for a Windows
+/// path), with forward slashes, and inside a JSON string.
+///
+/// The literal spelling comes first, so a platform whose separator needs no
+/// escaping keeps the plain placeholder rather than an escaped one that means
+/// the same thing. Where the root holds no backslash, several are equal.
+pub(crate) fn written_spellings(root: &str) -> [(String, &'static str); 4] {
+    [
+        (root.to_string(), ""),
+        (root.replace('\\', "\\\\"), ":escaped"),
+        (root.replace('\\', "/"), ":slash"),
+        // The spelling inside a JSON string, which also escapes quotes and
+        // control characters. Equal to the escaped one for a plain backslash.
+        (json_escaped(root), ":json"),
+    ]
 }
 
 pub(crate) fn json_escaped(text: &str) -> String {
@@ -1188,18 +1219,7 @@ fn root_spellings(mappings: &[PathMapping]) -> Vec<(String, String)> {
         if root.is_empty() {
             continue;
         }
-        // The literal spelling first, so a platform whose separator needs no
-        // escaping keeps the plain placeholder rather than an escaped one that
-        // means the same thing.
-        for (spelling, suffix) in [
-            (root.to_string(), ""),
-            (root.replace('\\', "\\\\"), ":escaped"),
-            (root.replace('\\', "/"), ":slash"),
-            // The spelling inside a JSON string, which also escapes quotes
-            // and control characters. Equal to the escaped one for a plain
-            // backslash, and skipped below when it is.
-            (json_escaped(root), ":json"),
-        ] {
+        for (spelling, suffix) in written_spellings(root) {
             // Two variants can share a spelling here and still stand for
             // different placeholders in stored text, which a receiving root
             // that needs no escaping must restore all the same.
@@ -1962,6 +1982,29 @@ mod windows_tests {
         let mut perms = std::fs::metadata(path).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn a_resolved_root_without_its_verbatim_prefix_is_normalized() {
+        let directory = tempfile::tempdir().unwrap();
+        let managed = directory.path().join("managed");
+        std::fs::create_dir(&managed).unwrap();
+        let target = directory.path().join("target");
+        std::os::windows::fs::symlink_dir(&managed, &target).unwrap();
+        let resolved = managed.canonicalize().unwrap();
+        let plain = crate::target_plain::without_verbatim_prefix(resolved.clone());
+        assert_ne!(resolved, plain);
+        let mappings = [PathMapping::new(&target, "target")];
+
+        for printed in [&resolved, &plain] {
+            let line = format!("cargo:rustc-env=GENERATED={}\\out\n", printed.display());
+            let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
+            assert_eq!(
+                String::from_utf8_lossy(&normalized),
+                "cargo:rustc-env=GENERATED=${target}\\out\n",
+                "{line}"
+            );
+        }
     }
 
     #[test]
