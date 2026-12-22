@@ -1127,10 +1127,15 @@ pub(crate) fn with_resolved_root_aliases(mappings: &[PathMapping]) -> Vec<PathMa
         let short = [&mapping.root, &plain]
             .into_iter()
             .filter_map(|path| short_name_alias(path));
+        // Spellings, so compare the text: on Windows `Path` equality takes
+        // `C:/work` and `C:\work` for one path, and a root written with
+        // forward slashes, as Cargo's OUT_DIR partly is, would lose its
+        // backslash alias.
         for alias in [resolved, plain.clone()].into_iter().chain(short) {
-            if alias != mapping.root
+            if alias.as_os_str() != mapping.root.as_os_str()
                 && !aliases.iter().any(|existing| {
-                    existing.root == alias && existing.placeholder == mapping.placeholder
+                    existing.root.as_os_str() == alias.as_os_str()
+                        && existing.placeholder == mapping.placeholder
                 })
             {
                 aliases.push(PathMapping::new(alias, &mapping.placeholder));
@@ -2090,6 +2095,27 @@ mod windows_tests {
                 "{line}"
             );
         }
+    }
+
+    /// Cargo writes part of `OUT_DIR` with forward slashes, which `Path`
+    /// equality does not tell apart from backslashes, yet a script that
+    /// resolves it prints backslashes only.
+    #[test]
+    fn a_root_written_with_forward_slashes_keeps_its_backslash_alias() {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("build").join("app").join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let plain = crate::target_plain::without_verbatim_prefix(out.canonicalize().unwrap());
+        let slashed = PathBuf::from(plain.to_string_lossy().replace('\\', "/"));
+        assert_eq!(slashed, plain, "Path equality ignores the separator");
+        let mappings = [PathMapping::new(&slashed, "build_script_out_dir")];
+
+        let line = format!("cargo:rustc-env=GENERATED={}\\gen.rs\n", plain.display());
+        let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
+        assert_eq!(
+            String::from_utf8_lossy(&normalized),
+            "cargo:rustc-env=GENERATED=${build_script_out_dir}\\gen.rs\n"
+        );
     }
 
     #[test]

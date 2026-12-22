@@ -1209,6 +1209,26 @@ fn external_link_dirs(text: &str, mappings: &[PathMapping]) -> BTreeSet<String> 
         .collect()
 }
 
+/// Whether restoring `stored` as `restored` would split a `rustc-flags` value
+/// into other words. Cargo splits that value on whitespace, so a placeholder
+/// that comes back as a path with spaces, such as the long form of an 8.3
+/// name the script printed to avoid them, would turn one flag into several.
+/// Declining such a hit runs the script, which prints what it printed before.
+fn restore_splits_rustc_flags(stored: &[u8], restored: &[u8]) -> bool {
+    let (Ok(stored), Ok(restored)) = (std::str::from_utf8(stored), std::str::from_utf8(restored))
+    else {
+        return false;
+    };
+    let words = |text: &str| {
+        text.lines()
+            .filter_map(cargo_directive)
+            .filter_map(|directive| directive.strip_prefix("rustc-flags="))
+            .map(|value| value.split_whitespace().count())
+            .collect::<Vec<_>>()
+    };
+    words(stored) != words(restored)
+}
+
 fn output_names_missing_link_dir(stdout: &[u8], mappings: &[PathMapping]) -> bool {
     let Ok(text) = std::str::from_utf8(stdout) else {
         return false;
@@ -2811,7 +2831,13 @@ fn restore(
         std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
     );
     let mappings = build_script_mappings();
-    let stdout = denormalize_output_text(&stdout, &mappings);
+    let stored_stdout = stdout;
+    let stdout = denormalize_output_text(&stored_stdout, &mappings);
+    // A script can print a root's 8.3 name to keep spaces out of a flag; the
+    // stored placeholder would come back as the long path and split it.
+    if restore_splits_rustc_flags(&stored_stdout, &stdout) {
+        return Ok(None);
+    }
     // A result stored before such scripts were excluded names a link target
     // that is gone. Decline before installing its tree, so the rerun starts
     // from the OUT_DIR Cargo left rather than from stale cached files.
@@ -4533,6 +4559,37 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Cargo splits a `rustc-flags` value on whitespace, so a restore that
+    /// expands a placeholder into a path with spaces there is declined, and
+    /// one that keeps every value's words, or touches other directives, is
+    /// not.
+    #[test]
+    fn a_restore_that_splits_a_rustc_flags_value_is_declined() {
+        let stored = "cargo:rustc-flags=-l static=z -L ${build_script_out_dir}\\lib\n";
+        let spaced = "cargo:rustc-flags=-l static=z -L C:\\my project\\out\\lib\n";
+        let plain = "cargo:rustc-flags=-l static=z -L C:\\work\\out\\lib\n";
+        assert!(restore_splits_rustc_flags(
+            stored.as_bytes(),
+            spaced.as_bytes()
+        ));
+        assert!(!restore_splits_rustc_flags(
+            stored.as_bytes(),
+            plain.as_bytes()
+        ));
+        let modern = stored.replace("cargo:", "cargo::");
+        let modern_spaced = spaced.replace("cargo:", "cargo::");
+        assert!(restore_splits_rustc_flags(
+            modern.as_bytes(),
+            modern_spaced.as_bytes()
+        ));
+        let search = "cargo:rustc-link-search=native=${build_script_out_dir}\n";
+        let search_spaced = "cargo:rustc-link-search=native=C:\\my project\\out\n";
+        assert!(!restore_splits_rustc_flags(
+            search.as_bytes(),
+            search_spaced.as_bytes()
+        ));
     }
 
     #[test]
