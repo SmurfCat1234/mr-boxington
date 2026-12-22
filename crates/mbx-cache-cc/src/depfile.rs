@@ -10,7 +10,7 @@ use mbx_cache_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::SystemTime;
 
 /// Marker distinguishing an include-directory name manifest from a file input.
@@ -628,20 +628,35 @@ fn folded_directory(directory: &Path) -> PathBuf {
 }
 
 /// Whether `ancestor` covers `descendant` although the two spell a shared
-/// prefix with different case.
+/// prefix differently: with different case, with 8.3 short names, or with a
+/// verbatim `\\?\` prefix.
 ///
 /// Two spellings are one directory only when the filesystem resolves them to
 /// the same place: a case-sensitive directory keeps `Include` and `include`
 /// apart, and nothing is merged on a platform that does not fold case.
+///
+/// Short names matter because a build script can pass its directories that
+/// way while `cl /sourceDependencies` reports the headers under their long
+/// names. aws-lc-sys does, to stay under `MAX_PATH`: `/I` names
+/// `C:\Users\me\CARGO~1\...\AWS-LC~1.0\aws-lc\include` and a header read from
+/// it arrives as `c:\users\me\.cargo\...\aws-lc-sys-0.45.0\aws-lc\include\openssl`.
+/// A replay rebuilds both from their normalized long names, where the child is
+/// covered, so publication has to find it covered too or the two keys differ.
+/// A `/I\\?\C:\...`, as `canonicalize` spells it, comes back the same way.
 fn spelled_differently_covers(ancestor: &Path, descendant: &Path) -> bool {
     if !cfg!(windows) {
         return false;
     }
-    if !folded_directory(descendant).starts_with(folded_directory(ancestor)) {
-        return false;
-    }
     // The same components, spelled the way the ancestor spells its own.
     let depth = ancestor.components().count();
+    if descendant.components().count() < depth {
+        return false;
+    }
+    // Cheap text checks first: resolving both spellings costs a filesystem
+    // call each, and most pairs share no prefix at all.
+    if !prefixes_may_name_one_directory(ancestor, descendant) {
+        return false;
+    }
     let mut respelled = ancestor.to_path_buf();
     respelled.extend(descendant.components().skip(depth));
     let (Ok(respelled_place), Ok(descendant_place)) = (
@@ -651,6 +666,78 @@ fn spelled_differently_covers(ancestor: &Path, descendant: &Path) -> bool {
         return false;
     };
     respelled_place == descendant_place && manifest_covers(ancestor, &respelled)
+}
+
+/// Whether the first components of `descendant` may name the directory
+/// `ancestor` names: each pair of components is equal apart from case or a
+/// verbatim prefix, or one side of it could be an 8.3 short name of the other.
+///
+/// Only the components that differ are checked for an alias shape, so two
+/// unrelated directories that both pass through `C:\Users\RUNNER~1` are told
+/// apart without a filesystem call.
+fn prefixes_may_name_one_directory(ancestor: &Path, descendant: &Path) -> bool {
+    ancestor
+        .components()
+        .zip(descendant.components())
+        .all(|(ours, theirs)| {
+            if let (Component::Prefix(ours), Component::Prefix(theirs)) = (ours, theirs)
+                && name_one_volume(ours.kind(), theirs.kind())
+            {
+                return true;
+            }
+            let (ours, theirs) = (ours.as_os_str(), theirs.as_os_str());
+            folded_directory(Path::new(ours)) == folded_directory(Path::new(theirs))
+                || names_a_short_alias(Path::new(ours))
+                || names_a_short_alias(Path::new(theirs))
+        })
+}
+
+/// Whether two path prefixes name one drive or share, either of them verbatim:
+/// `C:` and `\\?\C:`, or `\\server\share` and `\\?\UNC\server\share`.
+fn name_one_volume(ours: Prefix<'_>, theirs: Prefix<'_>) -> bool {
+    use Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
+    match (ours, theirs) {
+        (Disk(ours) | VerbatimDisk(ours), Disk(theirs) | VerbatimDisk(theirs)) => {
+            ours.eq_ignore_ascii_case(&theirs)
+        }
+        (
+            UNC(our_server, our_share) | VerbatimUNC(our_server, our_share),
+            UNC(their_server, their_share) | VerbatimUNC(their_server, their_share),
+        ) => {
+            folded_directory(Path::new(our_server)) == folded_directory(Path::new(their_server))
+                && folded_directory(Path::new(our_share))
+                    == folded_directory(Path::new(their_share))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a component of `path` could be an 8.3 short name, such as
+/// `CARGO~1` or `INDEXC~1.IO-`: at most eight characters, a `~` and a number
+/// at the end of them, and an extension of at most three.
+///
+/// Only a hint that two spellings may be one directory; the caller still
+/// resolves both before treating them as one.
+fn names_a_short_alias(path: &Path) -> bool {
+    path.components().any(|component| {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+        // Characters, not UTF-8 bytes: a short name may hold non-ASCII
+        // characters, which take more bytes here than in its OEM code page.
+        stem.chars().count() <= 8
+            && extension.chars().count() <= 3
+            && !extension.contains('.')
+            && stem.rsplit_once('~').is_some_and(|(base, number)| {
+                !base.is_empty()
+                    && !number.is_empty()
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
 }
 
 /// Lexical parent removal is safe only when the removed directory exists and

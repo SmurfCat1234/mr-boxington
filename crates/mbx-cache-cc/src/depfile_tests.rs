@@ -158,6 +158,130 @@ fn spellings_of_one_windows_directory_share_one_manifest_in_any_order() {
     assert_eq!(nested, [caller]);
 }
 
+/// aws-lc-sys passes `/I` as 8.3 short names while `/sourceDependencies`
+/// reports long ones. A replay sees only the long names, where the child is
+/// covered, so publication must reach the same set or every lookup misses.
+#[cfg(windows)]
+#[test]
+fn a_short_name_include_directory_covers_a_child_reported_by_its_long_name() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let long = workspace.path().join("aws-lc-sys-0.45.0");
+    std::fs::create_dir_all(long.join("include").join("openssl")).expect("include directory");
+    // The alias NTFS gives the first name of this shape, on a volume that
+    // makes short names at all.
+    let short = workspace.path().join("AWS-LC~1.0");
+    if std::fs::canonicalize(&short).ok() != std::fs::canonicalize(&long).ok() {
+        eprintln!("skipped: no 8.3 alias for {}", long.display());
+        return;
+    }
+    let reported_child = long.join("include").join("openssl");
+    let published = minimal_manifest_directories(BTreeSet::from([
+        short.join("include"),
+        reported_child.clone(),
+    ]));
+    assert_eq!(published, [short.join("include")]);
+    let replayed =
+        minimal_manifest_directories(BTreeSet::from([long.join("include"), reported_child]));
+    assert_eq!(replayed, [long.join("include")]);
+    // And the other way round: a long name covers a child spelled short.
+    let reversed = minimal_manifest_directories(BTreeSet::from([
+        long.join("include"),
+        short.join("include").join("openssl"),
+    ]));
+    assert_eq!(reversed, [long.join("include")]);
+}
+
+#[test]
+fn only_eight_dot_three_shapes_read_as_short_aliases() {
+    for alias in [
+        "CARGO~1",
+        "INDEXC~1.IO-",
+        "AWS-LC~1.0",
+        "PROGRA~2",
+        "ÄÖÜÉÈ~1.ÄB",
+    ] {
+        assert!(names_a_short_alias(Path::new(alias)), "{alias}");
+    }
+    for name in [
+        "aws-lc-sys-0.45.0",
+        "~1",
+        "backup~",
+        "name~x",
+        "LONGNAME1~1",
+        "file~1.text",
+    ] {
+        assert!(!names_a_short_alias(Path::new(name)), "{name}");
+    }
+}
+
+/// A build script that canonicalizes a directory passes `/I\\?\C:\...`. A
+/// replay rebuilds it from its normalized name in the ordinary spelling, where
+/// an ordinary ancestor covers it, so publication must find it covered too.
+#[cfg(windows)]
+#[test]
+fn a_verbatim_directory_shares_a_manifest_with_its_ordinary_spelling() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let include = root.join("include");
+    std::fs::create_dir_all(include.join("sub")).expect("include directory");
+    let verbatim = |path: &Path| PathBuf::from(format!(r"\\?\{}", path.display()));
+    for (ancestor, descendant) in [
+        (root.clone(), verbatim(&include)),
+        (verbatim(&root), include.clone()),
+        (include.clone(), verbatim(&include.join("sub"))),
+    ] {
+        assert_eq!(
+            minimal_manifest_directories(BTreeSet::from([ancestor.clone(), descendant])),
+            [ancestor]
+        );
+    }
+    let both = minimal_manifest_directories(BTreeSet::from([include.clone(), verbatim(&include)]));
+    assert_eq!(both.len(), 1, "{both:?}");
+    // Two directories stay two, whichever way they are spelled.
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).expect("other directory");
+    let apart = minimal_manifest_directories(BTreeSet::from([include, verbatim(&other)]));
+    assert_eq!(apart.len(), 2, "{apart:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn verbatim_prefixes_name_the_drive_or_share_they_wrap() {
+    for (ours, theirs, same) in [
+        (r"C:\a", r"\\?\c:\a", true),
+        (r"C:\a", r"\\?\D:\a", false),
+        (r"\\Server\share\a", r"\\?\UNC\server\Share\a", true),
+        (r"\\server\share\a", r"\\?\UNC\server\other\a", false),
+        (r"C:\a", r"\\.\C:\a", false),
+    ] {
+        assert_eq!(
+            prefixes_may_name_one_directory(Path::new(ours), Path::new(theirs)),
+            same,
+            "{ours} {theirs}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn only_differing_components_are_read_for_a_short_alias() {
+    let ancestor = Path::new(r"C:\Users\RUNNER~1\work\a\include");
+    // Both pass through the same alias, but `a` and `b` cannot be one
+    // directory: no filesystem call is needed to tell them apart.
+    assert!(!prefixes_may_name_one_directory(
+        ancestor,
+        Path::new(r"C:\Users\RUNNER~1\work\b\include\openssl"),
+    ));
+    assert!(prefixes_may_name_one_directory(
+        ancestor,
+        Path::new(r"c:\users\runneradmin\work\a\include\openssl"),
+    ));
+    assert!(prefixes_may_name_one_directory(
+        Path::new(r"C:\Users\me\CARGO~1\registry\AWS-LC~1.0\include"),
+        Path::new(r"c:\users\me\.cargo\registry\aws-lc-sys-0.45.0\include\openssl"),
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
