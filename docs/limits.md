@@ -58,7 +58,8 @@ form, with and without Windows' `\\?\` prefix, and by its 8.3 short name.
 On Windows, a result whose stdout or stderr names one of those paths by a
 spelling other than its own is not stored (`build-script-prints-root-alias`):
 the symlink-resolved path without `\\?\` when it differs from the path itself,
-a share path, or an 8.3 short name. A hit would write the path's own spelling
+a share path, an 8.3 short name, or the path with other separators or letter
+case followed by more of a name, such as `+old`. A hit would write the path's own spelling
 in its place, and anything that followed it, such as `+old` or `\..`, would
 then name a different file.
 

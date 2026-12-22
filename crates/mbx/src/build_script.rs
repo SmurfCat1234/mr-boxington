@@ -2368,6 +2368,9 @@ fn output_spellings(needles: &BTreeSet<String>) -> BTreeSet<String> {
                     .into_iter()
                     .map(|(spelling, _)| spelling),
             );
+            // Rust's `{:?}` also writes a control character as `\u{1b}`.
+            let debug = format!("{form:?}");
+            spellings.insert(debug[1..debug.len() - 1].to_string());
         }
     }
     spellings

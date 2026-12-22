@@ -1104,44 +1104,85 @@ pub(crate) fn normalize_output_text(bytes: &[u8], mappings: &[PathMapping]) -> V
 /// still uses the original mappings, so an alias becomes the receiver's literal
 /// path rather than its resolved storage location.
 ///
-/// Only spellings that name the root itself are replaced: the root, its
-/// verbatim resolved path, and a plain resolved path that differs from the
-/// root only in its separators or letter case. A restore writes each back as
-/// the root, which reaches the same file whatever follows the match. Other
-/// spellings a script may print are restored as a different name, so text
-/// that still names one is not stored at all ([`names_unrestorable_alias`]).
+/// The root and its verbatim resolved path are replaced as they always were. A
+/// plain resolved path that differs from the root only in its separators or
+/// letter case is replaced only where its name ends. Other spellings a script
+/// may print would be restored as a different name, so they are left as they
+/// are and the text is not stored ([`names_unrestorable_alias`]).
 pub(crate) fn normalize_output_text_with_aliases(
     bytes: &[u8],
     mappings: &[PathMapping],
 ) -> Vec<u8> {
-    normalize_output_text(bytes, &root_aliases(mappings).0)
+    rewrite_stream(bytes, mappings).0
 }
 
-/// Whether `bytes`, once normalized, still names a root by a spelling a
-/// restore cannot write back: the plain form of a resolved path that is not
-/// the root's own (the target of a link, or a share as `\\server\share`), or
-/// an 8.3 short name. A restore would write the root's own name in its place,
-/// so a path that continued past that name, or left it through `..`, would
-/// reach a different file than the one the script named. Any occurrence
-/// counts, in every written form and at any boundary.
+/// Whether `bytes` names a root by a spelling a restore cannot write back: the
+/// plain form of a resolved path that is not the root's own (the target of a
+/// link, or a share as `\\server\share`), an 8.3 short name, or a plain form
+/// that differs from the root in separators or case and runs on into a longer
+/// name, such as `FIRST+old`. A restore would write the root's own name in its
+/// place, so the text would name a different file than the script did.
 pub(crate) fn names_unrestorable_alias(bytes: &[u8], mappings: &[PathMapping]) -> bool {
-    let (aliases, unrestorable) = root_aliases(mappings);
-    if unrestorable.is_empty() {
-        return false;
+    rewrite_stream(bytes, mappings).1
+}
+
+/// Normalize a stream and say whether a spelling a restore cannot write back
+/// is left in it. Both are decided in one longest-first pass, so a path that
+/// lies under another mapped root is seen before that root replaces its start.
+fn rewrite_stream(bytes: &[u8], mappings: &[PathMapping]) -> (Vec<u8>, bool) {
+    let aliases = root_aliases(mappings);
+    let mut spellings: Vec<(String, String, Rewrite)> = Vec::new();
+    for (group, rewrite) in [
+        (&aliases.exact, Rewrite::Anywhere),
+        (&aliases.at_name_end, Rewrite::AtNameEnd),
+        (&aliases.never, Rewrite::Never),
+    ] {
+        for (spelling, placeholder) in root_spellings(group) {
+            // The earlier group decides how a spelling it shares is treated.
+            if spellings.iter().any(|(existing, stand_in, earlier)| {
+                existing == &spelling && (*earlier != rewrite || stand_in == &placeholder)
+            }) {
+                continue;
+            }
+            spellings.push((spelling, placeholder, rewrite));
+        }
     }
-    let normalized = normalize_output_text(bytes, &aliases);
-    unrestorable
-        .iter()
-        .filter_map(|alias| alias.root.to_str())
-        .map(|root| root.trim_end_matches(['/', '\\']))
-        .filter(|root| !root.is_empty())
-        .any(|root| {
-            written_spellings(root).iter().any(|(spelling, _)| {
-                normalized
-                    .windows(spelling.len())
-                    .any(|window| window == spelling.as_bytes())
-            })
-        })
+    spellings.sort_by_key(|(spelling, ..)| std::cmp::Reverse(spelling.len()));
+
+    let mut normalized = bytes.to_vec();
+    let mut left = false;
+    for (spelling, placeholder, rewrite) in spellings {
+        let (spelling, placeholder) = (spelling.as_bytes(), placeholder.as_bytes());
+        match rewrite {
+            Rewrite::Anywhere => {
+                normalized = replace_bytes(&normalized, spelling, placeholder);
+                continue;
+            }
+            Rewrite::AtNameEnd => {
+                normalized = replace_bytes_at(&normalized, spelling, placeholder, ends_at_name_end);
+            }
+            Rewrite::Never => {}
+        }
+        left |= normalized
+            .windows(spelling.len())
+            .any(|window| window == spelling);
+    }
+    (normalized, left)
+}
+
+/// How a stream may rewrite one spelling of a root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rewrite {
+    Anywhere,
+    AtNameEnd,
+    Never,
+}
+
+/// The spellings of the roots, grouped by how a stream may rewrite them.
+struct RootAliases {
+    exact: Vec<PathMapping>,
+    at_name_end: Vec<PathMapping>,
+    never: Vec<PathMapping>,
 }
 
 /// Normalize a value a build script declared as an input, keyed by the roots
@@ -1158,19 +1199,19 @@ pub(crate) fn normalize_input_text(bytes: &[u8], mappings: &[PathMapping]) -> Ve
     normalize_output_text(bytes, &aliases)
 }
 
-/// The spellings of each root that a restore writes back as the root, and
-/// separately those it cannot. Missing roots retain their literal mapping
-/// without inventing an alias.
+/// The spellings of each root, grouped by how a stream may rewrite them.
+/// Missing roots retain their literal mapping without inventing an alias.
 ///
 /// On Windows the resolved path carries the verbatim `\\?\` prefix, which a
 /// script that resolves a path and strips it (as `dunce` does) never prints,
 /// so its plain forms ([`plain_spellings`]) are spellings too, and so is the
 /// 8.3 short name of the root and of its resolved path ([`short_name_alias`]).
 /// Elsewhere the plain form is the resolved one and there are no short names,
-/// so nothing is unrestorable and the alias set is what it was.
-fn root_aliases(mappings: &[PathMapping]) -> (Vec<PathMapping>, Vec<PathMapping>) {
-    let mut aliases = mappings.to_vec();
-    let mut unrestorable = Vec::new();
+/// so the other two groups are empty and the alias set is what it was.
+fn root_aliases(mappings: &[PathMapping]) -> RootAliases {
+    let mut exact = mappings.to_vec();
+    let mut at_name_end = Vec::new();
+    let mut never = Vec::new();
     for mapping in mappings {
         let Ok(resolved) = mapping.root.canonicalize() else {
             continue;
@@ -1178,24 +1219,23 @@ fn root_aliases(mappings: &[PathMapping]) -> (Vec<PathMapping>, Vec<PathMapping>
         let plain = plain_spellings(&resolved);
         for path in std::iter::once(&mapping.root).chain(&plain) {
             if let Some(alias) = short_name_alias(path) {
-                push_alias(&mut unrestorable, mapping, alias);
+                push_alias(&mut never, mapping, alias);
             }
         }
-        push_alias(&mut aliases, mapping, resolved);
+        push_alias(&mut exact, mapping, resolved);
         for alias in plain {
             if names_the_root(&alias, &mapping.root) {
-                push_alias(&mut aliases, mapping, alias);
+                push_alias(&mut at_name_end, mapping, alias);
             } else {
-                push_alias(&mut unrestorable, mapping, alias);
+                push_alias(&mut never, mapping, alias);
             }
         }
     }
-    unrestorable.retain(|alias| {
-        !aliases.iter().any(|existing| {
-            same_spelling(&existing.root, &alias.root) && existing.placeholder == alias.placeholder
-        })
-    });
-    (aliases, unrestorable)
+    RootAliases {
+        exact,
+        at_name_end,
+        never,
+    }
 }
 
 /// The spellings of a resolved path without Windows' verbatim prefix: `C:\x`
@@ -1415,6 +1455,25 @@ fn ends_at_boundary(haystack: &[u8], end: usize) -> bool {
 }
 
 pub(crate) fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    replace_bytes_at(haystack, needle, replacement, ends_at_boundary)
+}
+
+/// Whether a match ending at `end` ends its file name there: at the end of the
+/// text, a separator, or a character no Windows file name holds. A space or
+/// `+` can continue a name, and DEL is allowed in one.
+fn ends_at_name_end(haystack: &[u8], end: usize) -> bool {
+    haystack
+        .get(end)
+        .is_none_or(|byte| *byte < 0x20 || br#"\/"<>:|?*"#.contains(byte))
+}
+
+/// [`replace_bytes`] where `boundary` says whether a match may end at a byte.
+fn replace_bytes_at(
+    haystack: &[u8],
+    needle: &[u8],
+    replacement: &[u8],
+    boundary: fn(&[u8], usize) -> bool,
+) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return haystack.to_vec();
     }
@@ -1422,7 +1481,7 @@ pub(crate) fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) 
     let mut index = 0;
     while index <= haystack.len() - needle.len() {
         if &haystack[index..index + needle.len()] == needle
-            && ends_at_boundary(haystack, index + needle.len())
+            && boundary(haystack, index + needle.len())
         {
             out.extend_from_slice(replacement);
             index += needle.len();
@@ -2364,6 +2423,66 @@ mod windows_tests {
             "cargo:rustc-env=GENERATED=${build_script_out_dir}\\gen.rs\n"
         );
         assert!(!names_unrestorable_alias(line.as_bytes(), &mappings));
+
+        // A longer name that starts with the root is not the root: restored
+        // through the placeholder it would be spelled after the other root.
+        for suffix in ["+old\\in.txt", " old\\in.txt"] {
+            let line = format!("cargo:rustc-env=DATA={}{suffix}\n", plain.display());
+            let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
+            assert_eq!(String::from_utf8_lossy(&normalized), line);
+            assert!(
+                names_unrestorable_alias(line.as_bytes(), &mappings),
+                "{line:?}"
+            );
+        }
+    }
+
+    /// A link's target that lies under another root must be seen before that
+    /// root replaces the start of it and hides the rest.
+    #[test]
+    fn a_link_target_under_another_root_is_still_seen() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let managed = home.join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        let target = directory.path().join("target");
+        std::os::windows::fs::symlink_dir(&managed, &target).unwrap();
+        let plain = crate::target_plain::without_verbatim_prefix(managed.canonicalize().unwrap());
+        let mappings = [
+            PathMapping::new(&home, "cargo_home"),
+            PathMapping::new(&target, "target"),
+        ];
+
+        let line = format!("cargo:rustc-env=X={}\\in.txt\n", plain.display());
+        assert!(names_unrestorable_alias(line.as_bytes(), &mappings));
+    }
+
+    /// A root that resolves to a share is printed as `\\server\share\...` by a
+    /// script that strips the verbatim prefix.
+    #[test]
+    fn a_share_behind_a_link_is_not_stored() {
+        let directory = tempfile::tempdir().unwrap();
+        let managed = directory.path().join("managed");
+        std::fs::create_dir(&managed).unwrap();
+        let text = managed.to_str().unwrap();
+        let (drive, rest) = text.split_once(':').unwrap();
+        let share = format!(r"\\localhost\{drive}${rest}");
+        let target = directory.path().join("target");
+        std::os::windows::fs::symlink_dir(&share, &target).unwrap();
+        let shared = target
+            .canonicalize()
+            .ok()
+            .filter(|path| path.to_string_lossy().starts_with(r"\\?\UNC\"));
+        if shared.is_none() {
+            eprintln!("skipped: no administrative share to resolve through");
+            return;
+        }
+        let mappings = [PathMapping::new(&target, "target")];
+
+        let line = format!("cargo:rustc-env=X={share}\\in.txt\n");
+        let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
+        assert_eq!(String::from_utf8_lossy(&normalized), line);
+        assert!(names_unrestorable_alias(line.as_bytes(), &mappings));
     }
 
     #[test]
