@@ -2150,9 +2150,9 @@ mod tests {
         let base = directory.path().canonicalize().unwrap();
         std::fs::create_dir(base.join("cargo")).unwrap();
         let root = base.join(".").join("cargo");
-        let (aliases, strict) = root_aliases(&[PathMapping::new(&root, "cargo_home")]);
-        assert_eq!(aliases.len(), 1, "{aliases:?}");
-        assert!(strict.is_empty(), "{strict:?}");
+        let aliases = root_aliases(&[PathMapping::new(&root, "cargo_home")]);
+        assert_eq!(aliases.exact.len(), 1, "{:?}", aliases.exact);
+        assert!(aliases.at_name_end.is_empty() && aliases.never.is_empty());
     }
     #[test]
     fn resolved_aliases_prefer_specific_roots_and_restore_literal_paths() {
