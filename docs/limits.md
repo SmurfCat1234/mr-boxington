@@ -59,9 +59,9 @@ On Windows, a result whose stdout or stderr names one of those paths by a
 spelling other than its own is not stored (`build-script-prints-root-alias`):
 the symlink-resolved path without `\\?\` when it differs from the path itself,
 a share path, an 8.3 short name, or the path with other separators or letter
-case followed by more of a name, such as `+old`. A hit would write the path's own spelling
-in its place, and anything that followed it, such as `+old` or `\..`, would
-then name a different file.
+case followed by more of a name, such as `+old`. A hit would write the path's
+own spelling in its place, and what followed it could then name a different
+file.
 
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.

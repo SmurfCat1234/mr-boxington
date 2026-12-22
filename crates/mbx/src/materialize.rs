@@ -1159,7 +1159,16 @@ fn rewrite_stream(bytes: &[u8], mappings: &[PathMapping]) -> (Vec<u8>, bool) {
                 continue;
             }
             Rewrite::AtNameEnd => {
-                normalized = replace_bytes_at(&normalized, spelling, placeholder, ends_at_name_end);
+                let escaped =
+                    placeholder.ends_with(b":escaped}") || placeholder.ends_with(b":json}");
+                let boundary = if escaped {
+                    ends_at_escaped_name_end
+                } else if placeholder.ends_with(b":slash}") {
+                    ends_at_slashed_name_end
+                } else {
+                    ends_at_name_end
+                };
+                normalized = replace_bytes_at(&normalized, spelling, placeholder, boundary);
             }
             Rewrite::Never => {}
         }
@@ -1222,14 +1231,17 @@ fn root_aliases(mappings: &[PathMapping]) -> RootAliases {
                 push_alias(&mut never, mapping, alias);
             }
         }
-        push_alias(&mut exact, mapping, resolved);
         for alias in plain {
+            if same_spelling(&alias, &resolved) {
+                continue;
+            }
             if names_the_root(&alias, &mapping.root) {
                 push_alias(&mut at_name_end, mapping, alias);
             } else {
                 push_alias(&mut never, mapping, alias);
             }
         }
+        push_alias(&mut exact, mapping, resolved);
     }
     RootAliases {
         exact,
@@ -1465,6 +1477,22 @@ fn ends_at_name_end(haystack: &[u8], end: usize) -> bool {
     haystack
         .get(end)
         .is_none_or(|byte| *byte < 0x20 || br#"\/"<>:|?*"#.contains(byte))
+}
+
+/// [`ends_at_name_end`] after a path written with forward slashes, which reads
+/// the same in plain and in escaped text: a `\u` may be an escaped character
+/// that continues the name.
+fn ends_at_slashed_name_end(haystack: &[u8], end: usize) -> bool {
+    !haystack[end..].starts_with(br"\u") && ends_at_name_end(haystack, end)
+}
+
+/// [`ends_at_name_end`] in text that escapes its backslashes, where a separator
+/// is a doubled one and a single one starts an escaped character.
+fn ends_at_escaped_name_end(haystack: &[u8], end: usize) -> bool {
+    match haystack.get(end) {
+        Some(b'\\') => haystack.get(end + 1) == Some(&b'\\'),
+        _ => ends_at_name_end(haystack, end),
+    }
 }
 
 /// [`replace_bytes`] where `boundary` says whether a match may end at a byte.
@@ -2153,7 +2181,15 @@ mod tests {
         let aliases = root_aliases(&[PathMapping::new(&root, "cargo_home")]);
         assert_eq!(aliases.exact.len(), 1, "{:?}", aliases.exact);
         assert!(aliases.at_name_end.is_empty() && aliases.never.is_empty());
+
+        // A linked root gains its resolved path, as before, and nothing else.
+        let linked = base.join("linked");
+        std::os::unix::fs::symlink(base.join("cargo"), &linked).unwrap();
+        let aliases = root_aliases(&[PathMapping::new(&linked, "cargo_home")]);
+        assert_eq!(aliases.exact.len(), 2, "{:?}", aliases.exact);
+        assert!(aliases.at_name_end.is_empty() && aliases.never.is_empty());
     }
+
     #[test]
     fn resolved_aliases_prefer_specific_roots_and_restore_literal_paths() {
         let directory = tempfile::tempdir().unwrap();
@@ -2426,8 +2462,12 @@ mod windows_tests {
 
         // A longer name that starts with the root is not the root: restored
         // through the placeholder it would be spelled after the other root.
-        for suffix in ["+old\\in.txt", " old\\in.txt"] {
-            let line = format!("cargo:rustc-env=DATA={}{suffix}\n", plain.display());
+        let escaped = plain.display().to_string().replace('\\', "\\\\");
+        for line in [
+            format!("cargo:rustc-env=DATA={}+old\\in.txt\n", plain.display()),
+            format!("cargo:rustc-env=DATA={} old\\in.txt\n", plain.display()),
+            format!("cargo:rustc-env=DATA={{\"file\":\"{escaped}\\u007fold\\\\in.txt\"}}\n"),
+        ] {
             let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
             assert_eq!(String::from_utf8_lossy(&normalized), line);
             assert!(
@@ -2435,6 +2475,42 @@ mod windows_tests {
                 "{line:?}"
             );
         }
+    }
+
+    /// Which bytes end a name depends on how the text writes its paths.
+    #[test]
+    fn a_name_end_is_read_the_way_the_path_is_written() {
+        // Plain text: `\u` starts a child such as `util`.
+        assert!(ends_at_name_end(br"\util", 0));
+        assert!(!ends_at_name_end(b"+old", 0));
+        // Forward slashes: it may as well be an escaped character.
+        assert!(!ends_at_slashed_name_end(br"\u007fold", 0));
+        assert!(ends_at_slashed_name_end(b"/util", 0));
+        assert!(ends_at_slashed_name_end(b"", 0));
+        // Escaped text: only a doubled backslash is a separator.
+        assert!(ends_at_escaped_name_end(br"\\util", 0));
+        assert!(!ends_at_escaped_name_end(br"\u007fold", 0));
+        assert!(ends_at_escaped_name_end(b"\"", 0));
+    }
+
+    /// The same alias in escaped text is still rewritten before a doubled
+    /// separator and at the end of its string.
+    #[test]
+    fn an_escaped_backslash_alias_is_rewritten_at_its_name_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let plain = crate::target_plain::without_verbatim_prefix(out.canonicalize().unwrap());
+        let slashed = PathBuf::from(plain.to_string_lossy().replace('\\', "/"));
+        let mappings = [PathMapping::new(&slashed, "build_script_out_dir")];
+        let child = plain.join("gen.rs");
+        let line = format!("cargo:rustc-env=A={child:?},{plain:?}\n");
+        let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
+        assert_eq!(
+            String::from_utf8_lossy(&normalized),
+            "cargo:rustc-env=A=\"${build_script_out_dir:escaped}\\\\gen.rs\",\"${build_script_out_dir:escaped}\"\n"
+        );
+        assert!(!names_unrestorable_alias(line.as_bytes(), &mappings));
     }
 
     /// A link's target that lies under another root must be seen before that

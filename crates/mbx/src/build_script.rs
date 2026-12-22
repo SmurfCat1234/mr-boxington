@@ -3932,9 +3932,10 @@ mod tests {
         assert!(descriptor["environment"][UNSET].is_null());
     }
 
-    /// Windows streams normalize resolved roots without `\\?\` and 8.3 short
-    /// names, which results stored earlier kept literally, so their keys say
-    /// so. Elsewhere there are no such aliases and the key stays as it was.
+    /// Results stored earlier on Windows may name a root by a spelling that is
+    /// now normalized or keeps the result from being stored, so the key says
+    /// which handling it had. Elsewhere there are no such spellings and the key
+    /// stays as it was.
     #[test]
     fn the_action_descriptor_names_windows_stream_aliases_only_on_windows() {
         let prediction = Prediction {
