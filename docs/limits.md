@@ -52,8 +52,15 @@ A result whose `OUT_DIR` files name the package directory, the workspace, the
 target directory, `OUT_DIR` itself, or the Cargo home is keyed on that path, so
 it is replayed only where the path is the same. mbx looks for each path as
 written, with doubled backslashes (what Rust's `{:?}` prints for a Windows
-path), with forward slashes, inside a JSON string, and in its
-symlink-resolved form, with and without Windows' `\\?\` prefix.
+path), with forward slashes, inside a JSON string, in its symlink-resolved
+form, with and without Windows' `\\?\` prefix, and by its 8.3 short name.
+
+On Windows, a result whose stdout or stderr names one of those paths by a
+spelling other than its own is not stored (`build-script-prints-root-alias`):
+the symlink-resolved path without `\\?\` when it differs from the path itself,
+a share path, or an 8.3 short name. A hit would write the path's own spelling
+in its place, and anything that followed it, such as `+old` or `\..`, would
+then name a different file.
 
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.

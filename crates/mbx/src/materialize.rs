@@ -1104,51 +1104,50 @@ pub(crate) fn normalize_output_text(bytes: &[u8], mappings: &[PathMapping]) -> V
 /// still uses the original mappings, so an alias becomes the receiver's literal
 /// path rather than its resolved storage location.
 ///
-/// The plain resolved spelling and the 8.3 short names match only where their
-/// name ends (see [`ends_at_name_end`]): a restore writes them back as the
-/// root's own, different name, so a match at the start of a longer component
-/// such as `C:\managed+old` or `FIRSTC~1+old` would point at another file.
-/// The root and its verbatim resolved spelling keep the boundary they had.
+/// Only spellings that name the root itself are replaced: the root, its
+/// verbatim resolved path, and a plain resolved path that differs from the
+/// root only in its separators or letter case. A restore writes each back as
+/// the root, which reaches the same file whatever follows the match. Other
+/// spellings a script may print are restored as a different name, so text
+/// that still names one is not stored at all ([`names_unrestorable_alias`]).
 pub(crate) fn normalize_output_text_with_aliases(
     bytes: &[u8],
     mappings: &[PathMapping],
 ) -> Vec<u8> {
-    let (aliases, strict) = root_aliases(mappings);
-    let mut spellings = root_spellings(&aliases)
-        .into_iter()
-        .map(|(spelling, placeholder)| (spelling, placeholder, false))
-        .collect::<Vec<_>>();
-    for (spelling, placeholder) in root_spellings(&strict) {
-        if !spellings
-            .iter()
-            .any(|(existing, stand_in, _)| existing == &spelling && stand_in == &placeholder)
-        {
-            spellings.push((spelling, placeholder, true));
-        }
+    normalize_output_text(bytes, &root_aliases(mappings).0)
+}
+
+/// Whether `bytes`, once normalized, still names a root by a spelling a
+/// restore cannot write back: the plain form of a resolved path that is not
+/// the root's own (the target of a link, or a share as `\\server\share`), or
+/// an 8.3 short name. A restore would write the root's own name in its place,
+/// so a path that continued past that name, or left it through `..`, would
+/// reach a different file than the one the script named. Any occurrence
+/// counts, in every written form and at any boundary.
+pub(crate) fn names_unrestorable_alias(bytes: &[u8], mappings: &[PathMapping]) -> bool {
+    let (aliases, unrestorable) = root_aliases(mappings);
+    if unrestorable.is_empty() {
+        return false;
     }
-    spellings.sort_by_key(|(root, _, _)| std::cmp::Reverse(root.len()));
-    let mut normalized = bytes.to_vec();
-    for (root, placeholder, strict) in spellings {
-        let boundary = if strict {
-            ends_at_name_end
-        } else {
-            ends_at_boundary
-        };
-        normalized = replace_bytes_at(
-            &normalized,
-            root.as_bytes(),
-            placeholder.as_bytes(),
-            boundary,
-        );
-    }
-    normalized
+    let normalized = normalize_output_text(bytes, &aliases);
+    unrestorable
+        .iter()
+        .filter_map(|alias| alias.root.to_str())
+        .map(|root| root.trim_end_matches(['/', '\\']))
+        .filter(|root| !root.is_empty())
+        .any(|root| {
+            written_spellings(root).iter().any(|(spelling, _)| {
+                normalized
+                    .windows(spelling.len())
+                    .any(|window| window == spelling.as_bytes())
+            })
+        })
 }
 
 /// Normalize a value a build script declared as an input, keyed by the roots
 /// and their fully resolved spellings only. A script receives the value as
-/// written and may act on its exact spelling, so the spellings it would only
-/// print (the plain and 8.3 forms that
-/// [`normalize_output_text_with_aliases`] adds) keep their own keys.
+/// written and may act on its exact spelling, so the other spellings of a
+/// root keep their own keys.
 pub(crate) fn normalize_input_text(bytes: &[u8], mappings: &[PathMapping]) -> Vec<u8> {
     let mut aliases = mappings.to_vec();
     for mapping in mappings {
@@ -1159,40 +1158,74 @@ pub(crate) fn normalize_input_text(bytes: &[u8], mappings: &[PathMapping]) -> Ve
     normalize_output_text(bytes, &aliases)
 }
 
-/// The roots with their fully resolved spellings, and separately the other
-/// spellings a build script may print for them, which match only where their
-/// name ends. Missing roots retain their literal mapping without inventing an
-/// alias.
+/// The spellings of each root that a restore writes back as the root, and
+/// separately those it cannot. Missing roots retain their literal mapping
+/// without inventing an alias.
 ///
 /// On Windows the resolved path carries the verbatim `\\?\` prefix, which a
 /// script that resolves a path and strips it (as `dunce` does) never prints,
-/// so the plain form is an alias too, and so is the 8.3 short name of the
-/// root and of its resolved path (see [`short_name_alias`]). Elsewhere the
-/// plain form is the resolved one, so the alias set is what it was.
+/// so its plain forms ([`plain_spellings`]) are spellings too, and so is the
+/// 8.3 short name of the root and of its resolved path ([`short_name_alias`]).
+/// Elsewhere the plain form is the resolved one and there are no short names,
+/// so nothing is unrestorable and the alias set is what it was.
 fn root_aliases(mappings: &[PathMapping]) -> (Vec<PathMapping>, Vec<PathMapping>) {
     let mut aliases = mappings.to_vec();
-    let mut strict = Vec::new();
+    let mut unrestorable = Vec::new();
     for mapping in mappings {
         let Ok(resolved) = mapping.root.canonicalize() else {
             continue;
         };
-        let plain = crate::target_plain::without_verbatim_prefix(resolved.clone());
-        for path in [&mapping.root, &plain] {
+        let plain = plain_spellings(&resolved);
+        for path in std::iter::once(&mapping.root).chain(&plain) {
             if let Some(alias) = short_name_alias(path) {
-                push_alias(&mut strict, mapping, alias);
+                push_alias(&mut unrestorable, mapping, alias);
             }
         }
         push_alias(&mut aliases, mapping, resolved);
-        push_alias(&mut strict, mapping, plain);
+        for alias in plain {
+            if names_the_root(&alias, &mapping.root) {
+                push_alias(&mut aliases, mapping, alias);
+            } else {
+                push_alias(&mut unrestorable, mapping, alias);
+            }
+        }
     }
-    // A spelling that is also the root's or the resolved one keeps that
-    // spelling's boundary.
-    strict.retain(|alias| {
+    unrestorable.retain(|alias| {
         !aliases.iter().any(|existing| {
             same_spelling(&existing.root, &alias.root) && existing.placeholder == alias.placeholder
         })
     });
-    (aliases, strict)
+    (aliases, unrestorable)
+}
+
+/// The spellings of a resolved path without Windows' verbatim prefix: `C:\x`
+/// for `\\?\C:\x`, and `\\server\share\x` for `\\?\UNC\server\share\x`.
+/// [`crate::target_plain::without_verbatim_prefix`] rewrites only the first,
+/// and its other callers compare containment by it, so the share form is
+/// derived here.
+pub(crate) fn plain_spellings(resolved: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![crate::target_plain::without_verbatim_prefix(
+        resolved.to_path_buf(),
+    )];
+    if let Some(share) = resolved
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\UNC\"))
+    {
+        spellings.push(PathBuf::from(format!(r"\\{share}")));
+    }
+    spellings
+}
+
+/// Whether `alias` names `root` itself, so a restore that writes the root in
+/// its place reaches the same file whatever follows: on Windows, where the
+/// spelling differs only in its separators or letter case.
+fn names_the_root(alias: &Path, root: &Path) -> bool {
+    if cfg!(windows) {
+        let spelled = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        spelled(alias).eq_ignore_ascii_case(&spelled(root))
+    } else {
+        alias == root
+    }
 }
 
 /// Add `alias` for `mapping`'s placeholder unless `aliases` already spells it.
@@ -1381,39 +1414,7 @@ fn ends_at_boundary(haystack: &[u8], end: usize) -> bool {
     }
 }
 
-/// Whether a plain or 8.3 short root matched at `end` ends its name there: at
-/// the end of the text, at a separator, or at a character no Windows file name
-/// holds, control characters below 0x20 such as a line end included (DEL is
-/// allowed in a name). [`ends_at_boundary`] also
-/// accepts punctuation such as `+`, and a space, which a longer name can hold:
-/// harmless where the match is restored as the same text, but not for a short
-/// name, restored as its long form. A short root printed alone before a space
-/// therefore stays in its own spelling, which is all the merge base did for
-/// any short name.
-fn ends_at_name_end(haystack: &[u8], end: usize) -> bool {
-    match haystack.get(end) {
-        None => true,
-        Some(byte) => {
-            *byte < 0x20
-                || matches!(
-                    byte,
-                    b'\\' | b'/' | b'"' | b'<' | b'>' | b':' | b'|' | b'?' | b'*'
-                )
-        }
-    }
-}
-
 pub(crate) fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
-    replace_bytes_at(haystack, needle, replacement, ends_at_boundary)
-}
-
-/// [`replace_bytes`] where `boundary` says whether a match may end at a byte.
-fn replace_bytes_at(
-    haystack: &[u8],
-    needle: &[u8],
-    replacement: &[u8],
-    boundary: fn(&[u8], usize) -> bool,
-) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return haystack.to_vec();
     }
@@ -1421,7 +1422,7 @@ fn replace_bytes_at(
     let mut index = 0;
     while index <= haystack.len() - needle.len() {
         if &haystack[index..index + needle.len()] == needle
-            && boundary(haystack, index + needle.len())
+            && ends_at_boundary(haystack, index + needle.len())
         {
             out.extend_from_slice(replacement);
             index += needle.len();
@@ -2166,40 +2167,40 @@ mod windows_tests {
         Some((long, short))
     }
 
+    /// aws-lc-sys prints its OUT_DIR like this, separators mixed. A restore
+    /// would write the long name in place of the short one, which reaches
+    /// another file once a path continues past it, so the short spelling is
+    /// left as printed and the result is not stored.
     #[test]
-    fn a_root_s_short_name_is_normalized() {
+    fn a_stream_that_prints_a_root_s_short_name_is_not_stored() {
         let directory = tempfile::tempdir().unwrap();
         let Some((out_dir, short)) = long_named_directory(directory.path()) else {
             eprintln!("skipped: this volume keeps no 8.3 short names");
             return;
         };
         let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
-        // aws-lc-sys prints its OUT_DIR like this, separators mixed.
-        let printed = format!(
-            "cargo:root={0}\ncargo:include={0}/include\ncargo:libdir={0}\\lib\n",
-            short.display()
-        );
-        let normalized = normalize_output_text_with_aliases(printed.as_bytes(), &mappings);
-        assert_eq!(
-            String::from_utf8_lossy(&normalized),
-            "cargo:root=${build_script_out_dir}\ncargo:include=${build_script_out_dir}/include\ncargo:libdir=${build_script_out_dir}\\lib\n",
-        );
-        // A restore writes the receiver's own path, in its long spelling.
-        assert_eq!(
-            denormalize_output_text(&normalized, &mappings),
+        let lines = |root: &Path| {
             format!(
                 "cargo:root={0}\ncargo:include={0}/include\ncargo:libdir={0}\\lib\n",
-                out_dir.display()
+                root.display()
             )
-            .as_bytes(),
-        );
+        };
+        let printed = lines(&short);
+        let normalized = normalize_output_text_with_aliases(printed.as_bytes(), &mappings);
+        assert_eq!(String::from_utf8_lossy(&normalized), printed);
+        assert!(names_unrestorable_alias(printed.as_bytes(), &mappings));
+        assert!(!names_unrestorable_alias(
+            lines(&out_dir).as_bytes(),
+            &mappings
+        ));
     }
 
-    /// A short name restores as its long form, so it is replaced only where
-    /// its name ends: a longer component that merely starts with it, such as
-    /// a sibling `FIRSTC~1+old`, names another directory and is left alone.
+    /// Whatever follows a short name, it is never rewritten, and the stream
+    /// that holds it is not stored: `FIRSTC~1+old`, `FIRSTC~1 old` and
+    /// `FIRSTC~1<DEL>` name other directories, and `FIRSTC~1\in.txt` would be
+    /// stored as a child of the root only to be declined anyway.
     #[test]
-    fn a_short_name_is_not_replaced_inside_a_longer_component() {
+    fn a_short_name_is_never_rewritten() {
         let directory = tempfile::tempdir().unwrap();
         let Some((out_dir, short)) = long_named_directory(directory.path()) else {
             eprintln!("skipped: this volume keeps no 8.3 short names");
@@ -2217,51 +2218,106 @@ mod windows_tests {
             "'x",
             "#x",
             "\u{7f}x",
+            "\\in.txt",
+            "/in.txt",
+            "\\..\\other\\in.txt",
+            "\"",
+            "",
         ] {
             let line = format!("cargo:rerun-if-changed={}{suffix}\n", short.display());
             let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
             assert_eq!(String::from_utf8_lossy(&normalized), line);
-        }
-        for (suffix, expected) in [
-            ("\\in.txt\n", "${build_script_out_dir}\\in.txt\n"),
-            ("/in.txt\n", "${build_script_out_dir}/in.txt\n"),
-            ("\n", "${build_script_out_dir}\n"),
-            ("\"\n", "${build_script_out_dir}\"\n"),
-            ("", "${build_script_out_dir}"),
-        ] {
-            let line = format!("{}{suffix}", short.display());
-            let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
-            assert_eq!(String::from_utf8_lossy(&normalized), expected, "{line:?}");
+            assert!(
+                names_unrestorable_alias(line.as_bytes(), &mappings),
+                "{line:?}"
+            );
         }
     }
 
-    /// A root reached through a link has a plain resolved spelling, restored as
-    /// the link's name, so a sibling of the resolved directory that merely
-    /// starts with it keeps its own path.
+    /// A root reached through a link has a plain resolved spelling, its
+    /// target's name, which a restore would write back as the link's. A
+    /// sibling such as `managed+old`, a path that leaves through `..`, or a
+    /// JSON-encoded continuation would then name another file, so the plain
+    /// spelling is never rewritten and its result is not stored. The verbatim
+    /// resolved spelling is still the root's, as it was.
     #[test]
-    fn a_plain_resolved_alias_is_not_replaced_inside_a_longer_component() {
+    fn a_link_target_s_plain_spelling_is_never_rewritten() {
         let directory = tempfile::tempdir().unwrap();
         let managed = directory.path().join("managed");
         std::fs::create_dir(&managed).unwrap();
         let target = directory.path().join("target");
         std::os::windows::fs::symlink_dir(&managed, &target).unwrap();
-        let plain = crate::target_plain::without_verbatim_prefix(managed.canonicalize().unwrap());
+        let resolved = managed.canonicalize().unwrap();
+        let plain = crate::target_plain::without_verbatim_prefix(resolved.clone());
+        assert_ne!(resolved, plain);
         let mappings = [PathMapping::new(&target, "target")];
 
-        let sibling = format!("cargo:rustc-env=X={}+old\\in.txt\n", plain.display());
-        let normalized = normalize_output_text_with_aliases(sibling.as_bytes(), &mappings);
-        assert_eq!(String::from_utf8_lossy(&normalized), sibling);
-        let child = format!("cargo:rustc-env=X={}\\in.txt\n", plain.display());
-        let normalized = normalize_output_text_with_aliases(child.as_bytes(), &mappings);
+        let escaped = plain.display().to_string().replace('\\', "\\\\");
+        for line in [
+            format!("cargo:rustc-env=X={}\\in.txt\n", plain.display()),
+            format!("cargo:rustc-env=X={}+old\\in.txt\n", plain.display()),
+            format!(
+                "cargo:rerun-if-changed={}\\..\\other\\in.txt\n",
+                plain.display()
+            ),
+            format!("cargo:rustc-env=CONFIG={{\"file\":\"{escaped}\\u007fold\\\\in.txt\"}}\n"),
+        ] {
+            let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
+            assert_eq!(String::from_utf8_lossy(&normalized), line);
+            assert!(
+                names_unrestorable_alias(line.as_bytes(), &mappings),
+                "{line:?}"
+            );
+        }
+
+        let line = format!("cargo:rustc-env=GENERATED={}\\out\n", resolved.display());
+        let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
         assert_eq!(
             String::from_utf8_lossy(&normalized),
-            "cargo:rustc-env=X=${target}\\in.txt\n"
+            "cargo:rustc-env=GENERATED=${target}\\out\n"
         );
+        assert!(!names_unrestorable_alias(line.as_bytes(), &mappings));
+    }
+
+    /// A share's verbatim path has a plain spelling too, which
+    /// [`crate::target_plain::without_verbatim_prefix`] leaves alone.
+    #[test]
+    fn a_share_s_plain_spelling_is_derived() {
+        assert_eq!(
+            plain_spellings(Path::new(r"\\?\UNC\server\share\repo")),
+            [
+                PathBuf::from(r"\\?\UNC\server\share\repo"),
+                PathBuf::from(r"\\server\share\repo"),
+            ]
+        );
+        assert_eq!(
+            plain_spellings(Path::new(r"\\?\C:\work\repo")),
+            [PathBuf::from(r"C:\work\repo")]
+        );
+    }
+
+    /// Only a spelling that differs in separators or letter case names the
+    /// root itself.
+    #[test]
+    fn a_spelling_names_the_root_up_to_separators_and_case() {
+        assert!(names_the_root(
+            Path::new(r"c:\Work\a"),
+            Path::new("C:/work/a")
+        ));
+        assert!(!names_the_root(
+            Path::new(r"C:\managed"),
+            Path::new(r"C:\target")
+        ));
+        assert!(!names_the_root(
+            Path::new(r"C:\work\a"),
+            Path::new(r"C:\work\a b")
+        ));
     }
 
     /// A sibling whose long name is the root's short name and a space is
     /// another directory: a watch on a file in it keys and replays as that
-    /// file, never as the same path under the root.
+    /// file, never as the same path under the root, and its result is not
+    /// stored.
     #[test]
     fn a_sibling_named_by_the_short_name_and_a_space_keeps_its_identity() {
         let directory = tempfile::tempdir().unwrap();
@@ -2285,29 +2341,7 @@ mod windows_tests {
             .strip_prefix("cargo:rerun-if-changed=")
             .unwrap();
         assert_eq!(std::fs::read(file).unwrap(), b"sibling");
-    }
-
-    #[test]
-    fn a_resolved_root_without_its_verbatim_prefix_is_normalized() {
-        let directory = tempfile::tempdir().unwrap();
-        let managed = directory.path().join("managed");
-        std::fs::create_dir(&managed).unwrap();
-        let target = directory.path().join("target");
-        std::os::windows::fs::symlink_dir(&managed, &target).unwrap();
-        let resolved = managed.canonicalize().unwrap();
-        let plain = crate::target_plain::without_verbatim_prefix(resolved.clone());
-        assert_ne!(resolved, plain);
-        let mappings = [PathMapping::new(&target, "target")];
-
-        for printed in [&resolved, &plain] {
-            let line = format!("cargo:rustc-env=GENERATED={}\\out\n", printed.display());
-            let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
-            assert_eq!(
-                String::from_utf8_lossy(&normalized),
-                "cargo:rustc-env=GENERATED=${target}\\out\n",
-                "{line}"
-            );
-        }
+        assert!(names_unrestorable_alias(watch.as_bytes(), &mappings));
     }
 
     /// Cargo writes part of `OUT_DIR` with forward slashes, which `Path`
@@ -2329,6 +2363,7 @@ mod windows_tests {
             String::from_utf8_lossy(&normalized),
             "cargo:rustc-env=GENERATED=${build_script_out_dir}\\gen.rs\n"
         );
+        assert!(!names_unrestorable_alias(line.as_bytes(), &mappings));
     }
 
     #[test]

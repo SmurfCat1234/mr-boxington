@@ -113,15 +113,16 @@ struct Action<'a> {
     /// in every profile that compiles it identically, yet a script can read
     /// the profile out of `OUT_DIR` and emit something that names it.
     profile: &'a str,
-    /// [`STREAM_ALIASES`] on Windows, where a script's stdout and stderr name
-    /// a root by its resolved path without `\\?\` or by an 8.3 short name and
-    /// both now normalize to the root's placeholder. A result stored before
-    /// that kept those spellings literally, and the stream of a script that
-    /// prints one changes while nothing else in its key does: a local cache
-    /// would refuse the new result as a conflicting one for the same key, and
-    /// a shared cache would go on restoring the old stream, naming the
-    /// checkout that published it (jdx/mr-boxington#1306). Absent elsewhere,
-    /// where these aliases do not exist, so those keys stay as they were.
+    /// [`STREAM_ALIASES`] on Windows, where a script's stdout and stderr may
+    /// name a root by its resolved path without `\\?\`, by a share path or by
+    /// an 8.3 short name. One that names the root itself now normalizes to its
+    /// placeholder, and a result whose streams hold any other is no longer
+    /// stored ([`crate::materialize::names_unrestorable_alias`]). A result
+    /// stored before kept those spellings literally: under the same key a
+    /// local cache would refuse the new result as a conflicting one, and a
+    /// shared cache would go on restoring the old stream, naming the checkout
+    /// that published it (jdx/mr-boxington#1306). Absent elsewhere, where
+    /// these spellings do not exist, so those keys stay as they were.
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_aliases: Option<&'static str>,
     version: u8,
@@ -890,6 +891,17 @@ pub(crate) fn run() -> Result<ExitCode> {
             record_bypass("build-script-wrote-its-inputs");
             return Ok(());
         }
+        // A restore writes a root's own name where the streams had a
+        // spelling of it that names another file once a path continues past
+        // it, so such a result is not stored.
+        let mappings = build_script_mappings();
+        if [&output.stdout, &output.stderr]
+            .into_iter()
+            .any(|stream| crate::materialize::names_unrestorable_alias(stream, &mappings))
+        {
+            record_bypass("build-script-prints-root-alias");
+            return Ok(());
+        }
         publish(&action, &action_bytes, &output.stdout, &output.stderr)?;
         record_prediction(invocation, action, &prediction)
     })();
@@ -1211,9 +1223,9 @@ fn external_link_dirs(text: &str, mappings: &[PathMapping]) -> BTreeSet<String> 
 
 /// Whether restoring `stored` as `restored` would split a `rustc-flags` value
 /// into other words. Cargo splits that value on whitespace, so a placeholder
-/// that comes back as a path with spaces, such as the long form of an 8.3
-/// name the script printed to avoid them, would turn one flag into several.
-/// Declining such a hit runs the script, which prints what it printed before.
+/// that comes back as a path with spaces, where the checkout that stored it
+/// had none, would turn one flag into several. Declining such a hit runs the
+/// script, which prints what it prints for this checkout.
 fn restore_splits_rustc_flags(stored: &[u8], restored: &[u8]) -> bool {
     let (Ok(stored), Ok(restored)) = (std::str::from_utf8(stored), std::str::from_utf8(restored))
     else {
@@ -2334,20 +2346,20 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
 fn output_spellings(needles: &BTreeSet<String>) -> BTreeSet<String> {
     let mut spellings = BTreeSet::new();
     for needle in needles {
-        let plain = crate::target_plain::without_verbatim_prefix(PathBuf::from(needle))
-            .to_string_lossy()
-            .into_owned();
+        let mut forms = vec![needle.clone()];
+        forms.extend(
+            crate::materialize::plain_spellings(Path::new(needle))
+                .into_iter()
+                .map(|plain| plain.to_string_lossy().into_owned()),
+        );
         // The 8.3 short spelling, on a volume that keeps them: Windows hands
         // it to some tools, which then print it.
-        let short = [needle.as_str(), plain.as_str()]
-            .into_iter()
+        let short = forms
+            .iter()
             .filter_map(|form| crate::materialize::short_name_alias(Path::new(form)))
             .map(|short| short.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        for form in [needle.as_str(), plain.as_str()]
-            .into_iter()
-            .chain(short.iter().map(String::as_str))
-        {
+        for form in forms.iter().chain(&short) {
             if form.is_empty() {
                 continue;
             }
@@ -2833,8 +2845,8 @@ fn restore(
     let mappings = build_script_mappings();
     let stored_stdout = stdout;
     let stdout = denormalize_output_text(&stored_stdout, &mappings);
-    // A script can print a root's 8.3 name to keep spaces out of a flag; the
-    // stored placeholder would come back as the long path and split it.
+    // A root restored as a path with spaces would split a flag the
+    // publishing checkout printed as one word.
     if restore_splits_rustc_flags(&stored_stdout, &stdout) {
         return Ok(None);
     }
@@ -3866,8 +3878,7 @@ mod tests {
     }
 
     /// A script receives a declared value as written and may act on its exact
-    /// spelling, so a root's 8.3 short name keeps its own digest even though
-    /// output normalization treats it as the root.
+    /// spelling, so a root's 8.3 short name keeps its own digest.
     #[cfg(windows)]
     #[test]
     fn an_environment_value_s_short_spelling_keeps_its_own_digest() {
@@ -3883,9 +3894,10 @@ mod tests {
             environment_digest(root.to_str().unwrap(), &mappings),
             environment_digest(short.to_str().unwrap(), &mappings),
         );
+        // Nor is it rewritten, so a watch keeps the file it names.
         assert_eq!(
             normalize_environment_value(short.to_str().unwrap(), &mappings),
-            "${manifest_dir}"
+            short.to_str().unwrap()
         );
     }
 
