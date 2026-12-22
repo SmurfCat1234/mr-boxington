@@ -1,0 +1,100 @@
+name: fork-release
+
+# Fork-only: builds this fork's `main` for x86_64 Windows and attaches the
+# binary to an unofficial prerelease, for people who want the fork's Windows
+# fixes before they land upstream. The build follows the Windows leg of
+# release.yml: a bootstrap mbx builds the release binary with its
+# build-script launcher, without the cache. Upstream releases still come from
+# release.yml in jdx/mr-boxington.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to create on this commit, such as v2.5.1-windows-fixes.1
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository == 'SmurfCat1234/mr-boxington' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the tag
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$ ]]; then
+            echo "::error::the tag must look like v2.5.1-windows-fixes.1"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust target
+        shell: bash
+        run: rustup target add "$TARGET"
+
+      - name: Bootstrap mbx
+        shell: bash
+        run: |
+          cargo build --package mbx --target-dir target/mbx-bootstrap-build
+          mkdir -p target/mbx-bootstrap
+          cp target/mbx-bootstrap-build/debug/mbx.exe target/mbx-bootstrap/mbx.exe
+
+      - name: Build
+        shell: bash
+        env:
+          MBX_RELEASE: 1
+          MBX_REQUIRE_BUILD_SCRIPT_LAUNCHER: 1
+        run: ./target/mbx-bootstrap/mbx.exe build --release --locked --package mbx --target "$TARGET"
+
+      - name: Check the binary runs
+        shell: bash
+        run: '"target/$TARGET/release/mbx.exe" --version'
+
+      - name: Archive
+        shell: bash
+        run: |
+          cp LICENSE NOTICE "target/$TARGET/release/"
+          (cd "target/$TARGET/release" && 7z a "$GITHUB_WORKSPACE/mbx-$TARGET.zip" mbx.exe LICENSE NOTICE)
+          sha256sum "mbx-$TARGET.zip" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish the prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$("target/$TARGET/release/mbx.exe" --version)"
+          upstream="$(git log -1 --format='%h %s' --first-parent HEAD)"
+          cat > notes.md <<EOF
+          Unofficial Windows build of mr-boxington from this fork's \`main\` ($GITHUB_SHA), not a jdx/mr-boxington release. \`mbx.exe --version\` reports \`$version\`.
+
+          It adds two Windows fixes that are not upstream yet:
+
+          - Build-script results that name their checkout with escaped separators, forward slashes, JSON escapes or 8.3 short names are no longer restored into other checkouts (jdx/mr-boxington#1306, https://github.com/$GITHUB_REPOSITORY/pull/6).
+          - MSVC objects whose include directories are 8.3 short names are reused across checkouts (https://github.com/$GITHUB_REPOSITORY/pull/7).
+
+          Linux and macOS are unaffected by these fixes: use the official releases there. Once a jdx/mr-boxington release contains them, switch back to it.
+
+          Install: extract \`mbx.exe\` into a folder on \`PATH\` (replacing an existing one), then run \`mbx setup\`. \`SHA256SUMS\` lists the archive's checksum. Latest commit on \`main\`: $upstream.
+          EOF
+          gh release create "$TAG" "mbx-$TARGET.zip" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "$TAG (unofficial Windows build)" \
+            --notes-file notes.md
