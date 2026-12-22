@@ -214,6 +214,54 @@ fn only_eight_dot_three_shapes_read_as_short_aliases() {
     }
 }
 
+/// A build script that canonicalizes a directory passes `/I\\?\C:\...`. A
+/// replay rebuilds it from its normalized name in the ordinary spelling, where
+/// an ordinary ancestor covers it, so publication must find it covered too.
+#[cfg(windows)]
+#[test]
+fn a_verbatim_directory_shares_a_manifest_with_its_ordinary_spelling() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let include = root.join("include");
+    std::fs::create_dir_all(include.join("sub")).expect("include directory");
+    let verbatim = |path: &Path| PathBuf::from(format!(r"\\?\{}", path.display()));
+    for (ancestor, descendant) in [
+        (root.clone(), verbatim(&include)),
+        (verbatim(&root), include.clone()),
+        (include.clone(), verbatim(&include.join("sub"))),
+    ] {
+        assert_eq!(
+            minimal_manifest_directories(BTreeSet::from([ancestor.clone(), descendant])),
+            [ancestor]
+        );
+    }
+    let both = minimal_manifest_directories(BTreeSet::from([include.clone(), verbatim(&include)]));
+    assert_eq!(both.len(), 1, "{both:?}");
+    // Two directories stay two, whichever way they are spelled.
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).expect("other directory");
+    let apart = minimal_manifest_directories(BTreeSet::from([include, verbatim(&other)]));
+    assert_eq!(apart.len(), 2, "{apart:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn verbatim_prefixes_name_the_drive_or_share_they_wrap() {
+    for (ours, theirs, same) in [
+        (r"C:\a", r"\\?\c:\a", true),
+        (r"C:\a", r"\\?\D:\a", false),
+        (r"\\Server\share\a", r"\\?\UNC\server\Share\a", true),
+        (r"\\server\share\a", r"\\?\UNC\server\other\a", false),
+        (r"C:\a", r"\\.\C:\a", false),
+    ] {
+        assert_eq!(
+            prefixes_may_name_one_directory(Path::new(ours), Path::new(theirs)),
+            same,
+            "{ours} {theirs}"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn only_differing_components_are_read_for_a_short_alias() {

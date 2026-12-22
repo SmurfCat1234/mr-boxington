@@ -10,7 +10,7 @@ use mbx_cache_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::SystemTime;
 
 /// Marker distinguishing an include-directory name manifest from a file input.
@@ -628,7 +628,8 @@ fn folded_directory(directory: &Path) -> PathBuf {
 }
 
 /// Whether `ancestor` covers `descendant` although the two spell a shared
-/// prefix differently: with different case, or with 8.3 short names.
+/// prefix differently: with different case, with 8.3 short names, or with a
+/// verbatim `\\?\` prefix.
 ///
 /// Two spellings are one directory only when the filesystem resolves them to
 /// the same place: a case-sensitive directory keeps `Include` and `include`
@@ -641,6 +642,7 @@ fn folded_directory(directory: &Path) -> PathBuf {
 /// it arrives as `c:\users\me\.cargo\...\aws-lc-sys-0.45.0\aws-lc\include\openssl`.
 /// A replay rebuilds both from their normalized long names, where the child is
 /// covered, so publication has to find it covered too or the two keys differ.
+/// A `/I\\?\C:\...`, as `canonicalize` spells it, comes back the same way.
 fn spelled_differently_covers(ancestor: &Path, descendant: &Path) -> bool {
     if !cfg!(windows) {
         return false;
@@ -667,8 +669,8 @@ fn spelled_differently_covers(ancestor: &Path, descendant: &Path) -> bool {
 }
 
 /// Whether the first components of `descendant` may name the directory
-/// `ancestor` names: each pair of components is equal apart from case, or one
-/// side of it could be an 8.3 short name of the other.
+/// `ancestor` names: each pair of components is equal apart from case or a
+/// verbatim prefix, or one side of it could be an 8.3 short name of the other.
 ///
 /// Only the components that differ are checked for an alias shape, so two
 /// unrelated directories that both pass through `C:\Users\RUNNER~1` are told
@@ -678,11 +680,36 @@ fn prefixes_may_name_one_directory(ancestor: &Path, descendant: &Path) -> bool {
         .components()
         .zip(descendant.components())
         .all(|(ours, theirs)| {
+            if let (Component::Prefix(ours), Component::Prefix(theirs)) = (ours, theirs)
+                && name_one_volume(ours.kind(), theirs.kind())
+            {
+                return true;
+            }
             let (ours, theirs) = (ours.as_os_str(), theirs.as_os_str());
             folded_directory(Path::new(ours)) == folded_directory(Path::new(theirs))
                 || names_a_short_alias(Path::new(ours))
                 || names_a_short_alias(Path::new(theirs))
         })
+}
+
+/// Whether two path prefixes name one drive or share, either of them verbatim:
+/// `C:` and `\\?\C:`, or `\\server\share` and `\\?\UNC\server\share`.
+fn name_one_volume(ours: Prefix<'_>, theirs: Prefix<'_>) -> bool {
+    use Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
+    match (ours, theirs) {
+        (Disk(ours) | VerbatimDisk(ours), Disk(theirs) | VerbatimDisk(theirs)) => {
+            ours.eq_ignore_ascii_case(&theirs)
+        }
+        (
+            UNC(our_server, our_share) | VerbatimUNC(our_server, our_share),
+            UNC(their_server, their_share) | VerbatimUNC(their_server, their_share),
+        ) => {
+            folded_directory(Path::new(our_server)) == folded_directory(Path::new(their_server))
+                && folded_directory(Path::new(our_share))
+                    == folded_directory(Path::new(their_share))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a component of `path` could be an 8.3 short name, such as
