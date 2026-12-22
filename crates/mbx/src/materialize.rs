@@ -1369,17 +1369,18 @@ fn ends_at_boundary(haystack: &[u8], end: usize) -> bool {
 }
 
 /// Whether an 8.3 short root matched at `end` ends its name there: at the end
-/// of the text, at a separator, at whitespace, which ends a path printed on its
-/// own in a flag list, or at a character no Windows file name holds.
-/// [`ends_at_boundary`] also accepts punctuation such as `+` that a longer
-/// name can hold, which is harmless where the match is restored as the same
-/// text but not for a short name, restored as its long form.
+/// of the text, at a separator, or at a character no Windows file name holds,
+/// control characters such as a line end included. [`ends_at_boundary`] also
+/// accepts punctuation such as `+`, and a space, which a longer name can hold:
+/// harmless where the match is restored as the same text, but not for a short
+/// name, restored as its long form. A short root printed alone before a space
+/// therefore stays in its own spelling, which is all the merge base did for
+/// any short name.
 fn ends_at_name_end(haystack: &[u8], end: usize) -> bool {
     match haystack.get(end) {
         None => true,
         Some(byte) => {
-            byte.is_ascii_whitespace()
-                || byte.is_ascii_control()
+            byte.is_ascii_control()
                 || matches!(
                     byte,
                     b'\\' | b'/' | b'"' | b'<' | b'>' | b':' | b'|' | b'?' | b'*'
@@ -2177,7 +2178,17 @@ mod windows_tests {
             return;
         };
         let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
-        for suffix in ["+old\\in.txt", "(1)\\in.txt", "-x", "_x", ".x", "'x", "#x"] {
+        for suffix in [
+            "+old\\in.txt",
+            "(1)\\in.txt",
+            " old\\in.txt",
+            " -l z",
+            "-x",
+            "_x",
+            ".x",
+            "'x",
+            "#x",
+        ] {
             let line = format!("cargo:rerun-if-changed={}{suffix}\n", short.display());
             let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
             assert_eq!(String::from_utf8_lossy(&normalized), line);
@@ -2186,7 +2197,6 @@ mod windows_tests {
             ("\\in.txt\n", "${build_script_out_dir}\\in.txt\n"),
             ("/in.txt\n", "${build_script_out_dir}/in.txt\n"),
             ("\n", "${build_script_out_dir}\n"),
-            (" -l z\n", "${build_script_out_dir} -l z\n"),
             ("\"\n", "${build_script_out_dir}\"\n"),
             ("", "${build_script_out_dir}"),
         ] {
@@ -2194,6 +2204,34 @@ mod windows_tests {
             let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
             assert_eq!(String::from_utf8_lossy(&normalized), expected, "{line:?}");
         }
+    }
+
+    /// A sibling whose long name is the root's short name and a space is
+    /// another directory: a watch on a file in it keys and replays as that
+    /// file, never as the same path under the root.
+    #[test]
+    fn a_sibling_named_by_the_short_name_and_a_space_keeps_its_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some((out_dir, short)) = long_named_directory(directory.path()) else {
+            eprintln!("skipped: this volume keeps no 8.3 short names");
+            return;
+        };
+        let sibling = PathBuf::from(format!("{} old", short.display()));
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("in.txt"), b"sibling").unwrap();
+        std::fs::write(out_dir.join("in.txt"), b"root").unwrap();
+        let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
+
+        let watch = format!("cargo:rerun-if-changed={}\\in.txt\n", sibling.display());
+        let keyed = normalize_output_text_with_aliases(watch.as_bytes(), &mappings);
+        assert_eq!(String::from_utf8_lossy(&keyed), watch);
+        let replayed = denormalize_output_text(&keyed, &mappings);
+        assert_eq!(String::from_utf8_lossy(&replayed), watch);
+        let file = watch
+            .trim_end()
+            .strip_prefix("cargo:rerun-if-changed=")
+            .unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"sibling");
     }
 
     #[test]
