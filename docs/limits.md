@@ -48,6 +48,21 @@ missing after the script runs does not prevent later hits. mbx checks only that
 each directory exists, not what it holds. A script whose link paths point into
 the target directory outside `OUT_DIR` is not cached at all.
 
+A result whose `OUT_DIR` files name the package directory, the workspace, the
+target directory, `OUT_DIR` itself, or the Cargo home is keyed on that path, so
+it is replayed only where the path is the same. mbx looks for each path as
+written, with doubled backslashes (what Rust's `{:?}` prints for a Windows
+path), with forward slashes, inside a JSON string, in its symlink-resolved
+form, with and without Windows' `\\?\` prefix, and by its 8.3 short name.
+
+On Windows, a result whose stdout or stderr names one of those paths by a
+spelling other than its own is not stored (`build-script-prints-root-alias`):
+the symlink-resolved path without `\\?\` when it differs from the path itself,
+a share path, an 8.3 short name, or the path with other separators or letter
+case followed by more of a name, such as `+old`. A hit would write the path's
+own spelling in its place, and what followed it could then name a different
+file.
+
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.
 

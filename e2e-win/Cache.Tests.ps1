@@ -201,6 +201,86 @@ fn main() {
         }
     }
 
+    # Rust's `{:?}` doubles every backslash, so a build script that writes a
+    # path under its package with it names the checkout in a spelling other
+    # than the one in CARGO_MANIFEST_DIR. That output must stay keyed on the
+    # checkout: restored into another one, it would compile the first
+    # checkout's files, and fail once that checkout is gone
+    # (jdx/mr-boxington#1306).
+    It 'keeps a build script output naming its checkout with escaped separators in that checkout (share <Share>)' -ForEach @(
+        @{ Share = '0' },
+        @{ Share = '1' }
+    ) {
+        $fixture = {
+            param([string]$Root)
+            New-Item -ItemType Directory -Path (Join-Path $Root 'src'), (Join-Path $Root 'data') | Out-Null
+            @'
+[package]
+name = "escaped-root-fixture"
+version = "0.1.0"
+edition = "2024"
+'@ | Set-Content -Encoding utf8 (Join-Path $Root 'Cargo.toml')
+            @'
+use std::path::Path;
+
+fn main() {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let message = Path::new(&manifest).join("data").join("message.txt");
+    println!("cargo:rerun-if-changed={}", message.display());
+    let source = format!("pub static MESSAGE: &str = include_str!({:?});\n", message.to_string_lossy());
+    let out_dir = std::env::var_os("OUT_DIR").unwrap();
+    std::fs::write(Path::new(&out_dir).join("generated.rs"), source).unwrap();
+}
+'@ | Set-Content -Encoding utf8 (Join-Path $Root 'build.rs')
+            @'
+include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+
+fn main() {
+    print!("{MESSAGE}");
+}
+'@ | Set-Content -Encoding utf8 (Join-Path $Root 'src\main.rs')
+            'shared message' | Set-Content -Encoding ascii -NoNewline (Join-Path $Root 'data\message.txt')
+        }
+
+        $original = @{
+            MBX_SHARE_WORKSPACE_ROOT = [Environment]::GetEnvironmentVariable('MBX_SHARE_WORKSPACE_ROOT', 'Process')
+            MBX_BUILD_SCRIPT_EXECUTION = [Environment]::GetEnvironmentVariable('MBX_BUILD_SCRIPT_EXECUTION', 'Process')
+        }
+        try {
+            $env:MBX_SHARE_WORKSPACE_ROOT = $Share
+            $env:MBX_BUILD_SCRIPT_EXECUTION = '1'
+            $first = Join-Path $script:TestRoot 'first'
+            $second = Join-Path $script:TestRoot 'second'
+            & $fixture $first
+            & $fixture $second
+
+            Set-Location $first
+            $lockfile = & cargo generate-lockfile 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $lockfile
+            Copy-Item Cargo.lock (Join-Path $second 'Cargo.lock')
+            $cold = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $cold
+            $cold | Should -Match 'stored locally' -Because $cold
+
+            # The second checkout has identical sources. Once the first is
+            # gone, a result restored from it names files that do not exist.
+            Set-Location $second
+            Remove-Item -Recurse -Force $first
+            $build = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $build
+            $generated = @(Get-ChildItem -Recurse -File -Filter generated.rs target\debug\build)
+            $generated.Count | Should -Be 1
+            $escaped = (Join-Path $second 'data\message.txt').Replace('\', '\\')
+            $source = Get-Content -Raw -LiteralPath $generated[0].FullName
+            $source.Contains("`"$escaped`"") | Should -BeTrue -Because $source
+            (& target\debug\escaped-root-fixture.exe | Out-String).Trim() | Should -Be 'shared message'
+        } finally {
+            foreach ($name in $original.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process')
+            }
+        }
+    }
+
     It 'restores an MSVC object compiled through mbx exec' {
         New-Item -ItemType Directory -Path src | Out-Null
         'int answer(void) { return 42; }' | Set-Content -Encoding ascii src\hello.c

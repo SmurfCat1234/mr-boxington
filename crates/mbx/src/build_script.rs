@@ -44,6 +44,23 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// schema newer than the one it knows.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 
+/// The version in the key a build script's prediction is filed under.
+///
+/// Version 1 predictions judged portability by searching the output for each
+/// root only as it is spelled in the environment, so a script that wrote a
+/// root with escaped backslashes or forward slashes was called portable, and
+/// its result, naming the checkout that produced it, was restored into others
+/// (jdx/mr-boxington#1306). Their payloads cannot say which search made them,
+/// so version 2 files predictions under new keys: every script runs once more
+/// and records its portability from the current search. Results stored under
+/// a version 1 prediction stay unreachable unless the current search finds
+/// the same output portable, and then they are, except on Windows, where
+/// [`Action::stream_aliases`] keeps them apart because their streams may not
+/// have been normalized the current way. The payload schema and the action
+/// schema version are unchanged, so released readers of shared manifests and
+/// deployed cache servers are unaffected.
+const INVOCATION_VERSION: u8 = 2;
+
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
     binary_action: &'a CacheDigest,
@@ -96,8 +113,23 @@ struct Action<'a> {
     /// in every profile that compiles it identically, yet a script can read
     /// the profile out of `OUT_DIR` and emit something that names it.
     profile: &'a str,
+    /// [`STREAM_ALIASES`] on Windows, where a script's stdout and stderr may
+    /// name a root by its resolved path without `\\?\`, by a share path or by
+    /// an 8.3 short name. One that names the root itself now normalizes to its
+    /// placeholder, and a result whose streams hold any other is no longer
+    /// stored ([`crate::materialize::names_unrestorable_alias`]). A result
+    /// stored before kept those spellings literally: under the same key a
+    /// local cache would refuse the new result as a conflicting one, and a
+    /// shared cache would go on restoring the old stream, naming the checkout
+    /// that published it (jdx/mr-boxington#1306). Absent elsewhere, where
+    /// these spellings do not exist, so those keys stay as they were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_aliases: Option<&'static str>,
     version: u8,
 }
+
+/// See [`Action::stream_aliases`].
+const STREAM_ALIASES: &str = "plain-and-short";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -756,7 +788,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     let invocation_bytes = canonical_json(&Invocation {
         binary_action: &binary_action,
         kind: ADAPTER,
-        version: 1,
+        version: INVOCATION_VERSION,
     })?;
     let invocation = CacheDigest::blake3(&invocation_bytes);
     let head = checkout_head();
@@ -857,6 +889,17 @@ pub(crate) fn run() -> Result<ExitCode> {
             // script read them as they were before. Cargo runs it again, and
             // that run starts from the tree this one left.
             record_bypass("build-script-wrote-its-inputs");
+            return Ok(());
+        }
+        // A restore writes a root's own name where the streams had a
+        // spelling of it that names another file once a path continues past
+        // it, so such a result is not stored.
+        let mappings = build_script_mappings();
+        if [&output.stdout, &output.stderr]
+            .into_iter()
+            .any(|stream| crate::materialize::names_unrestorable_alias(stream, &mappings))
+        {
+            record_bypass("build-script-prints-root-alias");
             return Ok(());
         }
         publish(&action, &action_bytes, &output.stdout, &output.stderr)?;
@@ -1178,6 +1221,26 @@ fn external_link_dirs(text: &str, mappings: &[PathMapping]) -> BTreeSet<String> 
         .collect()
 }
 
+/// Whether restoring `stored` as `restored` would split a `rustc-flags` value
+/// into other words. Cargo splits that value on whitespace, so a placeholder
+/// that comes back as a path with spaces, where the checkout that stored it
+/// had none, would turn one flag into several. Declining such a hit runs the
+/// script, which prints what it prints for this checkout.
+fn restore_splits_rustc_flags(stored: &[u8], restored: &[u8]) -> bool {
+    let (Ok(stored), Ok(restored)) = (std::str::from_utf8(stored), std::str::from_utf8(restored))
+    else {
+        return false;
+    };
+    let words = |text: &str| {
+        text.lines()
+            .filter_map(cargo_directive)
+            .filter_map(|directive| directive.strip_prefix("rustc-flags="))
+            .map(|value| value.split_whitespace().count())
+            .collect::<Vec<_>>()
+    };
+    words(stored) != words(restored)
+}
+
 fn output_names_missing_link_dir(stdout: &[u8], mappings: &[PathMapping]) -> bool {
     let Ok(text) = std::str::from_utf8(stdout) else {
         return false;
@@ -1384,6 +1447,7 @@ fn build_action(
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
         profile: &profile,
+        stream_aliases: cfg!(windows).then_some(STREAM_ALIASES),
         version: ACTION_SCHEMA_VERSION,
     })?;
     let digest = CacheDigest::blake3(&bytes);
@@ -2267,14 +2331,64 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
     search_output_tree(&root, &roots, commit)
 }
 
-/// Search the tree at `root` for each root's spellings and for `commit`. A
-/// commit also counts in an entry's name, since a restore recreates the names
-/// a run chose; a root's path cannot fit in one name.
+/// Every way generated text can write one of a root's spellings.
+///
+/// A script rarely copies a path into its output byte for byte. Rust's `{:?}`
+/// doubles each backslash, as a C string literal does, and JSON escapes it the
+/// same way; tools also write Windows paths with forward slashes. Aurora's
+/// `aurora-i18n` emits `include_str!("C:\\checkout\\locales\\de.ftl")`, and a
+/// search for the single-backslash path alone called that output portable, so
+/// another checkout restored it and compiled the first checkout's files. A
+/// symlink-resolved spelling also counts without Windows' verbatim `\\?\`
+/// prefix, which a script that strips it (as `dunce` does) never writes, and
+/// each form also counts by its 8.3 short name
+/// ([`crate::materialize::short_name_alias`]).
+fn output_spellings(needles: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut spellings = BTreeSet::new();
+    for needle in needles {
+        let mut forms = vec![needle.clone()];
+        forms.extend(
+            crate::materialize::plain_spellings(Path::new(needle))
+                .into_iter()
+                .map(|plain| plain.to_string_lossy().into_owned()),
+        );
+        // The 8.3 short spelling, on a volume that keeps them: Windows hands
+        // it to some tools, which then print it.
+        let short = forms
+            .iter()
+            .filter_map(|form| crate::materialize::short_name_alias(Path::new(form)))
+            .map(|short| short.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for form in forms.iter().chain(&short) {
+            if form.is_empty() {
+                continue;
+            }
+            spellings.extend(
+                crate::materialize::written_spellings(form)
+                    .into_iter()
+                    .map(|(spelling, _)| spelling),
+            );
+            // Rust's `{:?}` also writes a control character as `\u{1b}`.
+            let debug = format!("{form:?}");
+            spellings.insert(debug[1..debug.len() - 1].to_string());
+        }
+    }
+    spellings
+}
+
+/// Search the tree at `root` for each root's spellings, in every form
+/// [`output_spellings`] gives, and for `commit`. A commit also counts in an
+/// entry's name, since a restore recreates the names a run chose; a root's
+/// path cannot fit in one name.
 fn search_output_tree(
     root: &Path,
     roots: &[(&'static str, BTreeSet<String>)],
     commit: Option<&str>,
 ) -> Result<(Vec<String>, bool)> {
+    let roots = roots
+        .iter()
+        .map(|(name, needles)| (*name, output_spellings(needles)))
+        .collect::<Vec<_>>();
     let mut found = BTreeSet::new();
     let mut found_commit = false;
     let mut search = |haystack: &[u8]| {
@@ -2283,7 +2397,7 @@ fn search_output_tree(
         {
             found_commit = embeds_commit(haystack, commit);
         }
-        for (name, needles) in roots {
+        for (name, needles) in &roots {
             if !found.contains(name)
                 && needles
                     .iter()
@@ -2732,7 +2846,13 @@ fn restore(
         std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
     );
     let mappings = build_script_mappings();
-    let stdout = denormalize_output_text(&stdout, &mappings);
+    let stored_stdout = stdout;
+    let stdout = denormalize_output_text(&stored_stdout, &mappings);
+    // A root restored as a path with spaces would split a flag the
+    // publishing checkout printed as one word.
+    if restore_splits_rustc_flags(&stored_stdout, &stdout) {
+        return Ok(None);
+    }
     // A result stored before such scripts were excluded names a link target
     // that is gone. Decline before installing its tree, so the rerun starts
     // from the OUT_DIR Cargo left rather than from stale cached files.
@@ -2838,8 +2958,12 @@ fn normalize_environment_value(value: &str, mappings: &[PathMapping]) -> String 
 
 /// What the key records of one environment value: the digest of its portable
 /// spelling, so checkouts agree on it and the value itself is never stored.
+/// The script reads the value as written, so only a root's own and resolved
+/// spellings share a digest, not the forms it would merely print
+/// ([`crate::materialize::normalize_input_text`]).
 fn environment_digest(value: &str, mappings: &[PathMapping]) -> String {
-    CacheDigest::blake3(normalize_environment_value(value, mappings).as_bytes()).hash
+    let portable = crate::materialize::normalize_input_text(value.as_bytes(), mappings);
+    CacheDigest::blake3(&portable).hash
 }
 
 /// Cargo-provided values that are implicit inputs to the build-script unit.
@@ -3756,6 +3880,30 @@ mod tests {
         assert_ne!(environment_digest("", &[]), environment_digest("one", &[]));
     }
 
+    /// A script receives a declared value as written and may act on its exact
+    /// spelling, so a root's 8.3 short name keeps its own digest.
+    #[cfg(windows)]
+    #[test]
+    fn an_environment_value_s_short_spelling_keeps_its_own_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("a directory name too long for 8.3");
+        std::fs::create_dir(&root).unwrap();
+        let Some(short) = crate::materialize::short_name_alias(&root) else {
+            eprintln!("skipped: this volume keeps no 8.3 short names");
+            return;
+        };
+        let mappings = [PathMapping::new(&root, "manifest_dir")];
+        assert_ne!(
+            environment_digest(root.to_str().unwrap(), &mappings),
+            environment_digest(short.to_str().unwrap(), &mappings),
+        );
+        // Nor is it rewritten, so a watch keeps the file it names.
+        assert_eq!(
+            normalize_environment_value(short.to_str().unwrap(), &mappings),
+            short.to_str().unwrap()
+        );
+    }
+
     #[test]
     fn the_action_descriptor_holds_digests_of_environment_values() {
         const UNSET: &str = "MBX_TEST_NEVER_SET_BY_ANYTHING";
@@ -3782,6 +3930,37 @@ mod tests {
         assert_eq!(descriptor["environment"]["CARGO_PKG_NAME"], *digest);
         assert_eq!(descriptor["cargo_environment"]["CARGO_PKG_NAME"], *digest);
         assert!(descriptor["environment"][UNSET].is_null());
+    }
+
+    /// Results stored earlier on Windows may name a root by a spelling that is
+    /// now normalized or keeps the result from being stored, so the key says
+    /// which handling it had. Elsewhere there are no such spellings and the key
+    /// stays as it was.
+    #[test]
+    fn the_action_descriptor_names_windows_stream_aliases_only_on_windows() {
+        let prediction = Prediction {
+            default_package: false,
+            embedded_roots: Vec::new(),
+            environment: Vec::new(),
+            head: false,
+            inputs: Vec::new(),
+            link_dirs: Vec::new(),
+            portable_out_dir: true,
+            version: 5,
+        };
+        let (bytes, _) = build_action(
+            &CacheDigest::blake3(b"binary"),
+            &prediction,
+            &CheckoutHead::Read(None),
+        )
+        .unwrap()
+        .unwrap();
+        let descriptor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if cfg!(windows) {
+            assert_eq!(descriptor["stream_aliases"], STREAM_ALIASES);
+        } else {
+            assert!(descriptor.get("stream_aliases").is_none());
+        }
     }
 
     #[test]
@@ -4016,6 +4195,104 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         constant(directory.path(), "abc1234/stamp.json");
         assert!(searched(directory.path()));
+    }
+
+    /// The spellings a generated file can give a Windows checkout's path. The
+    /// search works on bytes, so it reads them the same on every platform.
+    const WINDOWS_MANIFEST_DIR: &str = r"C:\work\checkout\crates\i18n";
+
+    fn manifest_dir_found_in(generated: &str) -> bool {
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(out_dir.path().join("nested")).unwrap();
+        std::fs::write(out_dir.path().join("nested/generated.rs"), generated).unwrap();
+        let roots = [(
+            "CARGO_MANIFEST_DIR",
+            BTreeSet::from([WINDOWS_MANIFEST_DIR.to_owned()]),
+        )];
+        let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+        found == ["CARGO_MANIFEST_DIR"]
+    }
+
+    #[test]
+    fn a_root_written_with_escaped_backslashes_is_embedded() {
+        // What `format!("include_str!({:?})", path)` writes, as Aurora's
+        // aurora-i18n build script does (jdx/mr-boxington#1306).
+        let file = format!("{WINDOWS_MANIFEST_DIR}\\locales\\de.ftl");
+        let generated = format!("pub static DE: &str = include_str!({file:?});\n");
+        assert!(generated.contains(r"C:\\work\\checkout\\crates\\i18n\\locales"));
+        assert!(manifest_dir_found_in(&generated));
+    }
+
+    #[test]
+    fn a_root_written_with_forward_slashes_is_embedded() {
+        assert!(manifest_dir_found_in(
+            "include_str!(\"C:/work/checkout/crates/i18n/locales/de.ftl\");\n"
+        ));
+    }
+
+    #[test]
+    fn a_root_written_inside_a_json_string_is_embedded() {
+        let generated = serde_json::to_string(&serde_json::json!({
+            "locale": format!("{WINDOWS_MANIFEST_DIR}\\locales\\de.ftl"),
+        }))
+        .unwrap();
+        assert!(manifest_dir_found_in(&generated));
+    }
+
+    #[test]
+    fn a_root_absent_in_every_spelling_leaves_the_output_portable() {
+        assert!(!manifest_dir_found_in(
+            "include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/locales/de.ftl\"));\n"
+        ));
+        assert!(!manifest_dir_found_in(r"C:\\work\\other\\crates\\i18n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_root_written_by_its_short_name_is_embedded() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest_dir = directory
+            .path()
+            .join("a package directory too long for 8.3");
+        std::fs::create_dir(&manifest_dir).unwrap();
+        let Some(short) = crate::materialize::short_name_alias(&manifest_dir) else {
+            eprintln!("skipped: this volume keeps no 8.3 short names");
+            return;
+        };
+        let out_dir = directory.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        for written in [
+            format!("{}\\data\\msg.txt", short.display()),
+            format!("{:?}", short.join("data").join("msg.txt").to_string_lossy()),
+            format!("{}/data/msg.txt", short.display()),
+        ] {
+            std::fs::write(out_dir.join("generated.rs"), &written).unwrap();
+            let roots = [(
+                "CARGO_MANIFEST_DIR",
+                BTreeSet::from([manifest_dir.to_string_lossy().into_owned()]),
+            )];
+            let (found, _) = search_output_tree(&out_dir, &roots, None).unwrap();
+            assert_eq!(found, ["CARGO_MANIFEST_DIR"], "{written}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resolved_root_counts_without_its_verbatim_prefix() {
+        let out_dir = tempfile::tempdir().unwrap();
+        let resolved = std::fs::canonicalize(out_dir.path()).unwrap();
+        let resolved = resolved.to_string_lossy().into_owned();
+        assert!(resolved.starts_with(r"\\?\"), "{resolved}");
+        // What a script that strips the prefix, as `dunce` does, writes.
+        let plain = resolved.trim_start_matches(r"\\?\");
+        std::fs::write(
+            out_dir.path().join("generated.rs"),
+            format!("const OUT: &str = {plain:?};\n"),
+        )
+        .unwrap();
+        let roots = [("OUT_DIR", BTreeSet::from([resolved.clone()]))];
+        let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+        assert_eq!(found, ["OUT_DIR"]);
     }
 
     #[test]
@@ -4326,6 +4603,37 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Cargo splits a `rustc-flags` value on whitespace, so a restore that
+    /// expands a placeholder into a path with spaces there is declined, and
+    /// one that keeps every value's words, or touches other directives, is
+    /// not.
+    #[test]
+    fn a_restore_that_splits_a_rustc_flags_value_is_declined() {
+        let stored = "cargo:rustc-flags=-l static=z -L ${build_script_out_dir}\\lib\n";
+        let spaced = "cargo:rustc-flags=-l static=z -L C:\\my project\\out\\lib\n";
+        let plain = "cargo:rustc-flags=-l static=z -L C:\\work\\out\\lib\n";
+        assert!(restore_splits_rustc_flags(
+            stored.as_bytes(),
+            spaced.as_bytes()
+        ));
+        assert!(!restore_splits_rustc_flags(
+            stored.as_bytes(),
+            plain.as_bytes()
+        ));
+        let modern = stored.replace("cargo:", "cargo::");
+        let modern_spaced = spaced.replace("cargo:", "cargo::");
+        assert!(restore_splits_rustc_flags(
+            modern.as_bytes(),
+            modern_spaced.as_bytes()
+        ));
+        let search = "cargo:rustc-link-search=native=${build_script_out_dir}\n";
+        let search_spaced = "cargo:rustc-link-search=native=C:\\my project\\out\n";
+        assert!(!restore_splits_rustc_flags(
+            search.as_bytes(),
+            search_spaced.as_bytes()
+        ));
     }
 
     #[test]
