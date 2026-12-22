@@ -2943,8 +2943,12 @@ fn normalize_environment_value(value: &str, mappings: &[PathMapping]) -> String 
 
 /// What the key records of one environment value: the digest of its portable
 /// spelling, so checkouts agree on it and the value itself is never stored.
+/// The script reads the value as written, so only a root's own and resolved
+/// spellings share a digest, not the forms it would merely print
+/// ([`crate::materialize::normalize_input_text`]).
 fn environment_digest(value: &str, mappings: &[PathMapping]) -> String {
-    CacheDigest::blake3(normalize_environment_value(value, mappings).as_bytes()).hash
+    let portable = crate::materialize::normalize_input_text(value.as_bytes(), mappings);
+    CacheDigest::blake3(&portable).hash
 }
 
 /// Cargo-provided values that are implicit inputs to the build-script unit.
@@ -3859,6 +3863,30 @@ mod tests {
             environment_digest("two", &[])
         );
         assert_ne!(environment_digest("", &[]), environment_digest("one", &[]));
+    }
+
+    /// A script receives a declared value as written and may act on its exact
+    /// spelling, so a root's 8.3 short name keeps its own digest even though
+    /// output normalization treats it as the root.
+    #[cfg(windows)]
+    #[test]
+    fn an_environment_value_s_short_spelling_keeps_its_own_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("a directory name too long for 8.3");
+        std::fs::create_dir(&root).unwrap();
+        let Some(short) = crate::materialize::short_name_alias(&root) else {
+            eprintln!("skipped: this volume keeps no 8.3 short names");
+            return;
+        };
+        let mappings = [PathMapping::new(&root, "manifest_dir")];
+        assert_ne!(
+            environment_digest(root.to_str().unwrap(), &mappings),
+            environment_digest(short.to_str().unwrap(), &mappings),
+        );
+        assert_eq!(
+            normalize_environment_value(short.to_str().unwrap(), &mappings),
+            "${manifest_dir}"
+        );
     }
 
     #[test]
