@@ -1104,20 +1104,21 @@ pub(crate) fn normalize_output_text(bytes: &[u8], mappings: &[PathMapping]) -> V
 /// still uses the original mappings, so an alias becomes the receiver's literal
 /// path rather than its resolved storage location.
 ///
-/// An 8.3 short alias matches only where its name ends (see
-/// [`ends_at_name_end`]): unlike the root's own spelling, a restore writes it
-/// back as a different name, so a match at the start of a longer component
-/// such as `FIRSTC~1+old` would point at another file.
+/// The plain resolved spelling and the 8.3 short names match only where their
+/// name ends (see [`ends_at_name_end`]): a restore writes them back as the
+/// root's own, different name, so a match at the start of a longer component
+/// such as `C:\managed+old` or `FIRSTC~1+old` would point at another file.
+/// The root and its verbatim resolved spelling keep the boundary they had.
 pub(crate) fn normalize_output_text_with_aliases(
     bytes: &[u8],
     mappings: &[PathMapping],
 ) -> Vec<u8> {
-    let (aliases, short) = root_aliases(mappings);
+    let (aliases, strict) = root_aliases(mappings);
     let mut spellings = root_spellings(&aliases)
         .into_iter()
         .map(|(spelling, placeholder)| (spelling, placeholder, false))
         .collect::<Vec<_>>();
-    for (spelling, placeholder) in root_spellings(&short) {
+    for (spelling, placeholder) in root_spellings(&strict) {
         if !spellings
             .iter()
             .any(|(existing, stand_in, _)| existing == &spelling && stand_in == &placeholder)
@@ -1127,8 +1128,8 @@ pub(crate) fn normalize_output_text_with_aliases(
     }
     spellings.sort_by_key(|(root, _, _)| std::cmp::Reverse(root.len()));
     let mut normalized = bytes.to_vec();
-    for (root, placeholder, short) in spellings {
-        let boundary = if short {
+    for (root, placeholder, strict) in spellings {
+        let boundary = if strict {
             ends_at_name_end
         } else {
             ends_at_boundary
@@ -1158,17 +1159,19 @@ pub(crate) fn normalize_input_text(bytes: &[u8], mappings: &[PathMapping]) -> Ve
     normalize_output_text(bytes, &aliases)
 }
 
-/// The roots with the other spellings a build script may print for them, and
-/// separately their 8.3 short names. Missing roots retain their literal
-/// mapping without inventing an alias.
+/// The roots with their fully resolved spellings, and separately the other
+/// spellings a build script may print for them, which match only where their
+/// name ends. Missing roots retain their literal mapping without inventing an
+/// alias.
 ///
 /// On Windows the resolved path carries the verbatim `\\?\` prefix, which a
 /// script that resolves a path and strips it (as `dunce` does) never prints,
 /// so the plain form is an alias too, and so is the 8.3 short name of the
-/// root and of its resolved path (see [`short_name_alias`]).
+/// root and of its resolved path (see [`short_name_alias`]). Elsewhere the
+/// plain form is the resolved one, so the alias set is what it was.
 fn root_aliases(mappings: &[PathMapping]) -> (Vec<PathMapping>, Vec<PathMapping>) {
     let mut aliases = mappings.to_vec();
-    let mut short = Vec::new();
+    let mut strict = Vec::new();
     for mapping in mappings {
         let Ok(resolved) = mapping.root.canonicalize() else {
             continue;
@@ -1176,34 +1179,44 @@ fn root_aliases(mappings: &[PathMapping]) -> (Vec<PathMapping>, Vec<PathMapping>
         let plain = crate::target_plain::without_verbatim_prefix(resolved.clone());
         for path in [&mapping.root, &plain] {
             if let Some(alias) = short_name_alias(path) {
-                push_alias(&mut short, mapping, alias);
+                push_alias(&mut strict, mapping, alias);
             }
         }
         push_alias(&mut aliases, mapping, resolved);
-        push_alias(&mut aliases, mapping, plain);
+        push_alias(&mut strict, mapping, plain);
     }
-    // A short name that is also a long spelling keeps the long one's boundary.
-    short.retain(|alias| {
+    // A spelling that is also the root's or the resolved one keeps that
+    // spelling's boundary.
+    strict.retain(|alias| {
         !aliases.iter().any(|existing| {
-            existing.root.as_os_str() == alias.root.as_os_str()
-                && existing.placeholder == alias.placeholder
+            same_spelling(&existing.root, &alias.root) && existing.placeholder == alias.placeholder
         })
     });
-    (aliases, short)
+    (aliases, strict)
 }
 
 /// Add `alias` for `mapping`'s placeholder unless `aliases` already spells it.
-/// These are spellings, so the text is compared: on Windows `Path` equality
-/// takes `C:/work` and `C:\work` for one path, and a root written with forward
-/// slashes, as Cargo's OUT_DIR partly is, would lose its backslash alias.
 fn push_alias(aliases: &mut Vec<PathMapping>, mapping: &PathMapping, alias: PathBuf) {
-    if alias.as_os_str() != mapping.root.as_os_str()
+    if !same_spelling(&alias, &mapping.root)
         && !aliases.iter().any(|existing| {
-            existing.root.as_os_str() == alias.as_os_str()
-                && existing.placeholder == mapping.placeholder
+            same_spelling(&existing.root, &alias) && existing.placeholder == mapping.placeholder
         })
     {
         aliases.push(PathMapping::new(alias, &mapping.placeholder));
+    }
+}
+
+/// Whether two aliases spell the same root. On Windows the text is compared:
+/// `Path` equality takes `C:/work` and `C:\work` for one path, and a root
+/// written with forward slashes, as Cargo's OUT_DIR partly is, would lose its
+/// backslash alias. Elsewhere `Path` equality stays, so a root such as
+/// `/tmp/cache/./cargo` keeps the alias set it had, and with it the output
+/// normalization its unchanged action key stands for.
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.as_os_str() == b.as_os_str()
+    } else {
+        a == b
     }
 }
 
@@ -1368,9 +1381,10 @@ fn ends_at_boundary(haystack: &[u8], end: usize) -> bool {
     }
 }
 
-/// Whether an 8.3 short root matched at `end` ends its name there: at the end
-/// of the text, at a separator, or at a character no Windows file name holds,
-/// control characters such as a line end included. [`ends_at_boundary`] also
+/// Whether a plain or 8.3 short root matched at `end` ends its name there: at
+/// the end of the text, at a separator, or at a character no Windows file name
+/// holds, control characters below 0x20 such as a line end included (DEL is
+/// allowed in a name). [`ends_at_boundary`] also
 /// accepts punctuation such as `+`, and a space, which a longer name can hold:
 /// harmless where the match is restored as the same text, but not for a short
 /// name, restored as its long form. A short root printed alone before a space
@@ -1380,7 +1394,7 @@ fn ends_at_name_end(haystack: &[u8], end: usize) -> bool {
     match haystack.get(end) {
         None => true,
         Some(byte) => {
-            byte.is_ascii_control()
+            *byte < 0x20
                 || matches!(
                     byte,
                     b'\\' | b'/' | b'"' | b'<' | b'>' | b':' | b'|' | b'?' | b'*'
@@ -2066,6 +2080,20 @@ mod materialization_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Outside Windows a root is compared as a `Path`, as it was, so one
+    /// written with a `.` component gains no alias for its canonical
+    /// spelling and its output normalizes as before.
+    #[test]
+    fn a_unix_root_keeps_its_previous_alias_set() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        std::fs::create_dir(base.join("cargo")).unwrap();
+        let root = base.join(".").join("cargo");
+        let (aliases, strict) = root_aliases(&[PathMapping::new(&root, "cargo_home")]);
+        assert_eq!(aliases.len(), 1, "{aliases:?}");
+        assert!(strict.is_empty(), "{strict:?}");
+    }
     #[test]
     fn resolved_aliases_prefer_specific_roots_and_restore_literal_paths() {
         let directory = tempfile::tempdir().unwrap();
@@ -2188,6 +2216,7 @@ mod windows_tests {
             ".x",
             "'x",
             "#x",
+            "\u{7f}x",
         ] {
             let line = format!("cargo:rerun-if-changed={}{suffix}\n", short.display());
             let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
@@ -2204,6 +2233,30 @@ mod windows_tests {
             let normalized = normalize_output_text_with_aliases(line.as_bytes(), &mappings);
             assert_eq!(String::from_utf8_lossy(&normalized), expected, "{line:?}");
         }
+    }
+
+    /// A root reached through a link has a plain resolved spelling, restored as
+    /// the link's name, so a sibling of the resolved directory that merely
+    /// starts with it keeps its own path.
+    #[test]
+    fn a_plain_resolved_alias_is_not_replaced_inside_a_longer_component() {
+        let directory = tempfile::tempdir().unwrap();
+        let managed = directory.path().join("managed");
+        std::fs::create_dir(&managed).unwrap();
+        let target = directory.path().join("target");
+        std::os::windows::fs::symlink_dir(&managed, &target).unwrap();
+        let plain = crate::target_plain::without_verbatim_prefix(managed.canonicalize().unwrap());
+        let mappings = [PathMapping::new(&target, "target")];
+
+        let sibling = format!("cargo:rustc-env=X={}+old\\in.txt\n", plain.display());
+        let normalized = normalize_output_text_with_aliases(sibling.as_bytes(), &mappings);
+        assert_eq!(String::from_utf8_lossy(&normalized), sibling);
+        let child = format!("cargo:rustc-env=X={}\\in.txt\n", plain.display());
+        let normalized = normalize_output_text_with_aliases(child.as_bytes(), &mappings);
+        assert_eq!(
+            String::from_utf8_lossy(&normalized),
+            "cargo:rustc-env=X=${target}\\in.txt\n"
+        );
     }
 
     /// A sibling whose long name is the root's short name and a space is
