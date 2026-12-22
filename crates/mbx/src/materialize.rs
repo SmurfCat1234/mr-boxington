@@ -2464,7 +2464,10 @@ mod windows_tests {
         let directory = tempfile::tempdir().unwrap();
         let managed = directory.path().join("managed");
         std::fs::create_dir(&managed).unwrap();
-        let text = managed.to_str().unwrap();
+        // In its long spelling: a temporary directory may be given by its 8.3
+        // name, as on CI, and the resolved share is always the long one.
+        let long = crate::target_plain::without_verbatim_prefix(managed.canonicalize().unwrap());
+        let text = long.to_str().unwrap();
         let (drive, rest) = text.split_once(':').unwrap();
         let share = format!(r"\\localhost\{drive}${rest}");
         let target = directory.path().join("target");
