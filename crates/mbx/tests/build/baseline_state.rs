@@ -3,8 +3,8 @@
 //! so the unit's first edit starts from state instead of creating it. The
 //! state stays in the checkout; an edited unit stays private.
 use super::shared_state::{
-    convlib_outputs, forget_predictions_of, fresh_runner, latest_session_actions,
-    write_converging_project,
+    convlib_outputs, forget_predictions_of, fresh_runner, latest_session_actions, reused_objects,
+    rustc_remaps_carried_state, write_converging_project,
 };
 use super::*;
 
@@ -753,4 +753,230 @@ fn a_path_dependency_outside_the_workspace_gets_no_baseline_state() {
         "{cold}"
     );
     assert_eq!(units_with_state(store.path(), &project), 1, "{cold}");
+}
+
+/// A crate whose build script writes generated code and, beside it, a version
+/// file no source reads: what a version resource that follows every commit
+/// looks like to the crate.
+fn write_versioned_project(directory: &Path, version: &str, value: u32) {
+    std::fs::create_dir_all(directory.join("src")).unwrap();
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        "[package]\nname = \"versioned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf};
+fn main() {
+    println!("cargo:rerun-if-changed=version.txt");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    fs::write(out.join("generated.rs"), "pub const BASE: u32 = 7;\n").unwrap();
+    fs::copy("version.txt", out.join("version.res")).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(directory.join("version.txt"), version).unwrap();
+    std::fs::write(
+        directory.join("src/unedited.rs"),
+        "pub fn value() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("src/main.rs"),
+        format!(
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
+             mod unedited;\n\
+             fn main() {{ println!(\"{{}}\", BASE + unedited::value() + {value}); }}\n"
+        ),
+    )
+    .unwrap();
+    generate_lockfile(directory);
+}
+
+fn run_versioned(project: &Path) -> String {
+    let binary = format!("target/debug/versioned{}", std::env::consts::EXE_SUFFIX);
+    let output = Command::new(project.join(binary))
+        .output()
+        .expect("the built binary should run");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The tree a build script writes is handed to rustc at a path named for its
+/// contents. That path must not reach the arguments rustc checks its state
+/// against, or a new version alone makes it compile the crate from scratch.
+#[test]
+fn an_edit_after_a_build_script_wrote_something_else_reuses_state() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_versioned_project(project.path(), "1", 1);
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("first.json"),
+        &LOCAL,
+    );
+    assert_eq!(run_versioned(project.path()), "15");
+
+    write_versioned_project(project.path(), "2", 2);
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &LOCAL,
+    );
+    assert_eq!(run_versioned(project.path()), "16");
+    assert!(
+        reused_objects(store.path(), "versioned") > 0,
+        "rustc should reuse the unedited module's object"
+    );
+}
+
+/// The same for state another checkout stored: a clone of a newer commit has
+/// another version, and so another tree.
+#[test]
+fn carried_state_fits_a_checkout_whose_build_script_wrote_something_else() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let anywhere = [
+        ("MBX_SHARED_INCREMENTAL", "1"),
+        ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+    ];
+    write_versioned_project(first.path(), "1", 1);
+    build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("first.json"),
+        &anywhere,
+    );
+
+    write_versioned_project(second.path(), "2", 2);
+    build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &anywhere,
+    );
+    assert_eq!(run_versioned(second.path()), "16");
+    assert!(
+        reused_objects(store.path(), "versioned") > 0,
+        "rustc should reuse the unedited module's object"
+    );
+}
+
+/// Build a program that prints the first byte of a file the assembler reads
+/// from `OUT_DIR`, before and after the build script writes another byte.
+///
+/// rustc does not track such a file. When the path to it holds no digest, only
+/// a flag that differs for each tree keeps rustc from reusing the old object.
+///
+/// `script` is what the build script does with `blob`, the path to that file.
+/// `module` holds the assembly, where `ASM(path)` is the directive.
+fn check_assembled_file(script: &str, module: &str) {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    // Mach-O symbols carry an underscore the source does not spell.
+    let symbol = if cfg!(target_vendor = "apple") {
+        "_blob"
+    } else {
+        "blob"
+    };
+    let expand = |text: &str| {
+        text.replace(
+            "ASM(",
+            &format!(r#"std::arch::global_asm!(".data", ".globl {symbol}", "{symbol}:", INCBIN("#),
+        )
+        .replace("INCBIN(", r#"concat!(".incbin \"", "#)
+        .replace(")END", r#", "\""), ".text")"#)
+    };
+    write_versioned_project(project.path(), "1", 1);
+    std::fs::write(
+        project.path().join("build.rs"),
+        format!(
+            r##"use std::{{env, fs, path::PathBuf}};
+fn main() {{
+    println!("cargo:rerun-if-changed=version.txt");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let blob = out.join("blob");
+    fs::copy("version.txt", &blob).unwrap();
+    // The assembler reads a backslash as an escape.
+    let blob = blob.display().to_string().replace('\\', "/");
+    let mut generated = String::from("pub const BASE: u32 = 7;\n");
+    {}
+    fs::write(out.join("generated.rs"), generated).unwrap();
+}}
+"##,
+            expand(script)
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("src/main.rs"),
+        format!(
+            r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+mod unedited;
+mod assembled {{
+    {}
+    extern "C" {{ static blob: u8; }}
+    pub fn value() -> char {{ unsafe {{ blob as char }} }}
+}}
+fn main() {{ println!("{{}} {{}}", BASE + unedited::value(), assembled::value()); }}
+"#,
+            expand(module)
+        ),
+    )
+    .unwrap();
+    for version in ["1", "2"] {
+        std::fs::write(project.path().join("version.txt"), version).unwrap();
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{version}.json")),
+            &LOCAL,
+        );
+        assert_eq!(run_versioned(project.path()), format!("14 {version}"));
+    }
+}
+
+#[test]
+fn an_assembled_file_named_by_a_variable_is_read_again() {
+    check_assembled_file(
+        r#"println!("cargo:rustc-env=BLOB={blob}"); generated += "";"#,
+        r#"ASM(env!("BLOB"))END;"#,
+    );
+}
+
+#[test]
+fn an_assembled_file_named_by_generated_code_is_read_again() {
+    check_assembled_file(
+        r##"generated += &r#"ASM("BLOB")END;"#.replace("BLOB", &blob);"##,
+        "",
+    );
+}
+
+#[test]
+fn an_assembled_file_named_by_a_generated_macro_is_read_again() {
+    check_assembled_file(
+        r##"generated += &r#"macro_rules! assemble { () => { ASM("BLOB")END; } } pub(crate) use assemble;"#.replace("BLOB", &blob);"##,
+        "crate::assemble!();",
+    );
+}
+
+/// The value of `OUT_DIR` holds the digest, so the directive itself changes.
+/// On Windows its backslashes are not a path to the assembler.
+#[cfg(not(windows))]
+#[test]
+fn an_assembled_file_named_by_out_dir_is_read_again() {
+    check_assembled_file(
+        r#"generated += ""; let _ = blob;"#,
+        r#"ASM(env!("OUT_DIR"), "/blob")END;"#,
+    );
 }

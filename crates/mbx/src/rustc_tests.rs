@@ -1952,6 +1952,20 @@ fn a_stable_out_dir_is_mapped_by_name_beneath_its_root() {
             .any(|mapping| mapping.placeholder == "out_dir" && mapping.root == out_dir),
         "{mappings:?}"
     );
+    // The directory above is mapped too, for the flag rustc is given, and an
+    // input inside the tree still takes the tree's own name.
+    let mut portable = Portable {
+        mappings,
+        remaps: Vec::new(),
+        build_script_inputs: None,
+    };
+    assert_eq!(portable.map_out_dir_trees(root.clone()), Some(root.clone()));
+    let normalize = |path: &Path| normalize_mapped_path(path, &workspace, &portable.mappings);
+    assert_eq!(normalize(&root).unwrap(), "${out_dirs}");
+    assert_eq!(
+        normalize(&out_dir.join("generated.rs")).unwrap(),
+        "${out_dir}/generated.rs"
+    );
 
     // Cargo's own OUT_DIR, under the target directory, is not a root of its
     // own: it normalizes under `${target}` as it always did.
@@ -1965,6 +1979,33 @@ fn a_stable_out_dir_is_mapped_by_name_beneath_its_root() {
         !mappings
             .iter()
             .any(|mapping| mapping.placeholder == "out_dir")
+    );
+    let mut portable = Portable {
+        mappings,
+        remaps: Vec::new(),
+        build_script_inputs: None,
+    };
+    assert_eq!(portable.map_out_dir_trees(root), None);
+}
+
+/// rustc names a generated file by the directory above its tree; Cargo and
+/// the tools reading its diagnostics need the file's real path.
+#[test]
+fn a_diagnostic_in_a_stable_tree_names_the_file() {
+    let mappings = PathMapping::ordered(&[
+        PathMapping::new("/cache/out-dirs/v1", crate::out_dir::TREES_PLACEHOLDER),
+        PathMapping::new("/cache/out-dirs/v1/abcd", crate::out_dir::PLACEHOLDER),
+    ]);
+    let mut sink = Sink::default();
+    let captured = forward_stream_mapped(
+        &b"{\"file_name\":\"${out_dirs}/abcd/gen.rs\"}\n --> ${out_dirs}/abcd/gen.rs:1:29"[..],
+        &mut sink,
+        &mappings,
+    )
+    .unwrap();
+    assert_eq!(
+        captured,
+        &b"{\"file_name\":\"/cache/out-dirs/v1/abcd/gen.rs\"}\n --> /cache/out-dirs/v1/abcd/gen.rs:1:29"[..]
     );
 }
 

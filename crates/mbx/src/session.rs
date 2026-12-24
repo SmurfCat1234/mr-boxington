@@ -2889,6 +2889,12 @@ pub(crate) fn compiles_only_a_binary(arguments: &[OsString]) -> bool {
     !types.is_empty() && types.iter().all(|kind| *kind == "bin")
 }
 
+/// Whether rustc builds a program or a test, which no other crate is compiled
+/// against.
+pub(crate) fn compiles_a_final_crate(arguments: &[OsString]) -> bool {
+    compiles_only_a_binary(arguments) || arguments.iter().any(|argument| argument == "--test")
+}
+
 /// Whether rustc is asked for a native library output that mbx cannot cache:
 /// a `staticlib`, `cdylib`, or `dylib`, possibly beside an `rlib`.
 pub(crate) fn compiles_an_uncacheable_library(arguments: &[OsString]) -> bool {

@@ -348,6 +348,7 @@ fn compile_cached(
         &working_dir,
         Some(&initial_outputs.directory),
         initial_invocation.target(),
+        session::compiles_a_final_crate(scanned) && !crate::out_dir::reached_without_digest(),
     );
     portable.build_script_inputs = build_script_inputs;
     if instruments_coverage(arguments) {
@@ -5884,7 +5885,14 @@ impl Portable {
         self.mappings = PathMapping::ordered(&self.mappings);
     }
 
-    fn detect(working_dir: &Path, target_output: Option<&Path>, target: Option<&str>) -> Self {
+    /// `one_flag_for_all_trees` gives rustc the same flag whichever stable
+    /// `OUT_DIR` it reads; see [`crate::out_dir::TREES_PLACEHOLDER`].
+    fn detect(
+        working_dir: &Path,
+        target_output: Option<&Path>,
+        target: Option<&str>,
+        one_flag_for_all_trees: bool,
+    ) -> Self {
         let mut portable = Self {
             mappings: PathMapping::ordered(&path_mappings(working_dir, target_output, target)),
             remaps: Vec::new(),
@@ -5897,6 +5905,9 @@ impl Portable {
         if !session::share_out_dir_requested() {
             return portable;
         }
+        let trees = one_flag_for_all_trees
+            .then(|| portable.map_out_dir_trees(std::env::var_os(crate::out_dir::ROOT_ENV)?.into()))
+            .flatten();
         for name in PORTABLE_ENVIRONMENT {
             let Some(value) = std::env::var(name)
                 .ok()
@@ -5911,9 +5922,34 @@ impl Portable {
             else {
                 continue;
             };
-            portable.remaps.push((value.into(), placeholder));
+            let remap = match &trees {
+                Some(root) if Path::new(&value).starts_with(root) => (
+                    root.clone(),
+                    format!("${{{}}}", crate::out_dir::TREES_PLACEHOLDER),
+                ),
+                _ => (value.into(), placeholder),
+            };
+            portable.remaps.push(remap);
         }
         portable
+    }
+
+    /// Map the directory holding the stable trees, when `OUT_DIR` is one of
+    /// them. An input inside the tree still takes the tree's own placeholder,
+    /// the longer root; this one spells the remap flag and what rustc prints
+    /// because of it.
+    fn map_out_dir_trees(&mut self, root: PathBuf) -> Option<PathBuf> {
+        if !self
+            .mappings
+            .iter()
+            .any(|mapping| mapping.placeholder == crate::out_dir::PLACEHOLDER)
+        {
+            return None;
+        }
+        self.mappings
+            .push(PathMapping::new(&root, crate::out_dir::TREES_PLACEHOLDER));
+        self.mappings = PathMapping::ordered(&self.mappings);
+        Some(root)
     }
 
     /// The compiler arguments, with the remapping flags appended.

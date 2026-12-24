@@ -702,6 +702,19 @@ Copies created by older mbx versions are fully checked against the build script'
 output on first use. Matching trees receive an identity record without changing
 their contents or paths, preserving sharing after an upgrade.
 
+When rustc builds a program or a test, it is told to record the directory above
+as `${out_dirs}`, so source paths of generated files, in panic messages and
+debug info, read `${out_dirs}/<digest>/generated.rs`. That instruction is the
+same for every tree, so the crate keeps its incremental state when its build
+script's output changes. Two kinds of crates start from scratch then:
+
+- a library, whose metadata would otherwise name another path and make the
+  crates that depend on it miss.
+- a crate whose build script passes a path in `OUT_DIR` through another variable,
+  such as `cargo:rustc-env=BLOB=...`, or writes one into a generated file. rustc
+  does not track files that assembler directives read, and could reuse an object
+  made from the old file.
+
 The literal `OUT_DIR` value remains part of the key. Code that stores the path
 or derives a value from it sees the same value in both checkouts.
 

@@ -1233,3 +1233,41 @@ fn an_orphan_skipped_while_leased_waits_for_the_next_accounted_sweep() {
     assert_eq!(next.remaining_bytes, 0);
     assert!(!record.exists());
 }
+
+#[test]
+fn a_path_into_the_tree_is_found_in_any_spelling() {
+    let tree = Path::new("/work/target/debug/build/app-0123456789abcdef/out");
+    let tail = tree_tail(tree).unwrap();
+    for naming in [
+        "/work/target/debug/build/app-0123456789abcdef/out/blob",
+        r"\\?\C:\Work\target\debug\build\App-0123456789ABCDEF\out\blob",
+        r#"include!("C:\\work\\build\\app-0123456789abcdef\\out\\blob")"#,
+        "a:/elsewhere/app-0123456789abcdef/out",
+    ] {
+        assert!(names_tree(naming, &tail), "{naming}");
+    }
+    assert!(!names_tree(
+        "/work/target/debug/build/app-fedcba9876543210/out",
+        &tail
+    ));
+    assert!(!names_tree("0.1.0", &tail));
+}
+
+#[test]
+fn a_generated_source_naming_its_tree_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let tree = directory.path().join("app-0123456789abcdef/out");
+    let tail = tree_tail(&tree).unwrap();
+    let named = format!("include!({:?});", tree.join("blob"));
+    write_tree(
+        &tree,
+        &[
+            ("generated.rs", b"pub const BASE: u32 = 7;"),
+            ("object", format!("\0{named}").as_bytes()),
+        ],
+    );
+    assert!(!holds_its_own_path(&tree, &tail));
+
+    write_tree(&tree, &[("nested/generated.inc", named.as_bytes())]);
+    assert!(holds_its_own_path(&tree, &tail));
+}

@@ -211,6 +211,12 @@ fn only_a_binary_crate_type_is_a_possible_build_script() {
     let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     assert!(compiles_only_a_binary(&arguments(&["--crate-type", "bin"])));
     assert!(compiles_only_a_binary(&arguments(&["--crate-type=bin"])));
+    assert!(compiles_a_final_crate(&arguments(&["--crate-type=bin"])));
+    assert!(compiles_a_final_crate(&arguments(&["--test"])));
+    assert!(!compiles_a_final_crate(&arguments(&["--crate-type=lib"])));
+    assert!(!compiles_a_final_crate(&arguments(&[
+        "--crate-type=bin,lib"
+    ])));
     assert!(!compiles_only_a_binary(&arguments(&[
         "--crate-type",
         "lib"

@@ -43,6 +43,21 @@ pub(crate) const ROOT: &str = "out-dirs/v1";
 /// key then compares.
 pub(crate) const PLACEHOLDER: &str = "out_dir";
 
+/// The placeholder for the directory holding every stable tree, which is what
+/// rustc is told to remap.
+///
+/// rustc discards all of a crate's incremental state when the arguments it
+/// tracks differ, and `--remap-path-prefix` is one of them. A flag naming the
+/// tree holds its digest, so any change to what a build script writes, such as
+/// a version file that follows every commit, would cost the crate its state.
+/// The directory above is the same for every tree. Recorded paths keep the
+/// digest, which two checkouts with the same tree share.
+///
+/// Only a crate nothing depends on is compiled this way. A library's metadata
+/// names its generated sources, so with the digest in those names a change to
+/// any file in the tree would reach the crates above it.
+pub(crate) const TREES_PLACEHOLDER: &str = "out_dirs";
+
 /// How often a use is stamped. The marker is what collection ages, and a
 /// crate compiled in an edit loop would otherwise rewrite it every build.
 const USE_STAMP_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -119,6 +134,102 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Whether the crate can reach a file in the tree by a path without a digest:
+/// one in a variable other than `OUT_DIR`, such as
+/// `cargo:rustc-env=BLOB=$OUT_DIR/blob`, or one a build script wrote into a
+/// generated source.
+///
+/// Such a path stays the same when the tree changes. rustc does not track the
+/// files an assembler directive reads, so it could reuse an object made from
+/// the old file. A flag that differs for each tree makes it start over.
+pub(crate) fn reached_without_digest() -> bool {
+    let Some(original) = ORIGINAL.lock().unwrap().clone() else {
+        return false;
+    };
+    let tree = Path::new(&original);
+    let Some(tail) = tree_tail(tree) else {
+        return true;
+    };
+    std::env::vars_os()
+        .filter(|(name, _)| name != "OUT_DIR")
+        .any(|(_, value)| names_tree(&value.to_string_lossy(), &tail))
+        || holds_its_own_path(tree, &tail)
+}
+
+/// The last two components of `tree`, as [`names_tree`] compares them. They
+/// hold Cargo's hash for the package, and unlike the directories above them
+/// are spelled the same by whoever names the tree.
+fn tree_tail(tree: &Path) -> Option<String> {
+    let name = tree.file_name()?.to_string_lossy();
+    let parent = tree.parent()?.file_name()?.to_string_lossy();
+    Some(uniform(&format!("{parent}/{name}")))
+}
+
+/// `text` with one spelling for paths: lower case, and a single slash for each
+/// separator, also one escaped in a string literal.
+fn uniform(text: &str) -> String {
+    let mut uniform = String::with_capacity(text.len());
+    for character in text.chars() {
+        let character = match character {
+            '\\' => '/',
+            other => other.to_ascii_lowercase(),
+        };
+        if character != '/' || !uniform.ends_with('/') {
+            uniform.push(character);
+        }
+    }
+    uniform
+}
+
+fn names_tree(text: &str, tail: &str) -> bool {
+    uniform(text).contains(tail)
+}
+
+/// Whether a text file in `tree` names the tree. Only text can be a source, so
+/// a file with a zero byte near its start is not read further. A tree that
+/// cannot be read counts as naming itself.
+fn holds_its_own_path(tree: &Path, tail: &str) -> bool {
+    use std::io::Read as _;
+    const START: u64 = 8 * 1024;
+    let mut pending = vec![tree.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok((path, kind)) = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)))
+            else {
+                return true;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let mut contents = Vec::new();
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                return true;
+            };
+            if file
+                .by_ref()
+                .take(START)
+                .read_to_end(&mut contents)
+                .is_err()
+            {
+                return true;
+            }
+            if contents.contains(&0) {
+                continue;
+            }
+            if file.read_to_end(&mut contents).is_err()
+                || names_tree(&String::from_utf8_lossy(&contents), tail)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Hand a compilation that bypasses the cache the `OUT_DIR` Cargo gave it.
