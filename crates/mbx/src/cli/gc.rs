@@ -8,7 +8,7 @@ use crate::{store, target};
 use bytesize::ByteSize;
 use eyre::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// Where the collector a build started leaves what it freed, for the next
@@ -1285,10 +1285,10 @@ pub(crate) fn spawn_collector_from(executable: &Path, config: &Config) -> Result
                     .append(true)
                     .open(&log_path)
                 {
-                    Ok(log) => Stdio::from(log),
+                    Ok(log) => Some(log),
                     Err(error) => {
                         log::debug!("failed to open {}: {error}", log_path.display());
-                        Stdio::null()
+                        None
                     }
                 }
             }
@@ -1300,7 +1300,7 @@ pub(crate) fn spawn_collector_from(executable: &Path, config: &Config) -> Result
                         .expect("the sweep log has a parent")
                         .display()
                 );
-                Stdio::null()
+                None
             }
         };
     let mut command = Command::new(executable);
@@ -1312,13 +1312,8 @@ pub(crate) fn spawn_collector_from(executable: &Path, config: &Config) -> Result
         // an mbx command even when current_exe() is a hardlink named cargo;
         // removing the mode alone would still let argv[0] select the shim.
         .env("MBX_CARGO_SHIM_MODE", "0")
-        .env_remove("MBX_CARGO_SHIM_PATH")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr);
-    detach(&mut command);
-    command.spawn().wrap_err("failed to start the collector")?;
-    Ok(())
+        .env_remove("MBX_CARGO_SHIM_PATH");
+    start_detached(&mut command, stderr).wrap_err("failed to start the collector")
 }
 
 pub(super) fn collector_lock(store: &Path) -> Result<fslock::LockFile> {
@@ -1327,20 +1322,25 @@ pub(super) fn collector_lock(store: &Path) -> Result<fslock::LockFile> {
     Ok(fslock::LockFile::open(&path)?)
 }
 
-/// Keep the collector out of the terminal's process group, so the interrupt
-/// that stops the next build does not stop a sweep halfway through.
+/// Start the collector without a terminal, and out of its process group, so
+/// the interrupt that stops the next build does not stop a sweep halfway
+/// through.
 #[cfg(unix)]
-fn detach(command: &mut Command) {
+fn start_detached(command: &mut Command, stderr: Option<std::fs::File>) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
+    use std::process::Stdio;
+    command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr.map_or_else(Stdio::null, Stdio::from))
+        .spawn()
+        .map(drop)
 }
 
 #[cfg(windows)]
-fn detach(command: &mut Command) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+fn start_detached(command: &mut Command, stderr: Option<std::fs::File>) -> std::io::Result<()> {
+    super::collector_process::spawn(command, stderr).map(drop)
 }
 
 /// The sweep a build scheduled: `mbx gc --automatic`.

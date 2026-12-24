@@ -19,6 +19,8 @@ mod cache;
 mod cargo;
 mod cargo_invocation;
 mod clean;
+#[cfg(windows)]
+mod collector_process;
 mod doctor;
 mod edit;
 mod exec;
